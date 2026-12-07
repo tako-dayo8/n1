@@ -13,7 +13,7 @@ RUN CGO_ENABLED=0 go build -trimpath -o /out/n1 ./cmd/n1
 FROM debian:bookworm-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -m -s /bin/bash tester \

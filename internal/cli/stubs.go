@@ -2,31 +2,6 @@ package cli
 
 import "github.com/spf13/cobra"
 
-func newUseCmd() *cobra.Command {
-	var global bool
-
-	cmd := &cobra.Command{
-		Use:   "use <version>",
-		Short: "Install and switch to a Node.js version",
-		RunE: func(_ *cobra.Command, _ []string) error {
-			return notImplementedErr("use", 2)
-		},
-	}
-	cmd.Flags().BoolVarP(&global, "global", "g", false, "Set the global default Node.js version")
-	return cmd
-}
-
-func newListCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:     "list",
-		Aliases: []string{"ls"},
-		Short:   "List installed Node.js versions",
-		RunE: func(_ *cobra.Command, _ []string) error {
-			return notImplementedErr("list", 2)
-		},
-	}
-}
-
 func newAddCmd() *cobra.Command {
 	var saveDev bool
 

@@ -35,8 +35,8 @@
 
 - **`/tmp` 容量制限**: 本環境の `/tmp` tmpfs はクォータが小さいため、`go build` / `go test` 実行時は `GOTMPDIR` と `TMPDIR` を一時作業ディレクトリへ逃がすと安全。
 - **CGO / `-race`**: 本環境には C コンパイラ（`gcc`/`clang`）が未導入で `CGO_ENABLED=0` のため、ローカルでの `go test -race` は実行不可（通常の `go test -count=1 -cover ./...` で検証し、`-race` は C コンパイラのある CI 環境等で実施する）。
-- **依存モジュール**: `github.com/spf13/cobra v1.10.2` を導入済み（Step 1）。
-- **バイナリ動作確認用 Docker サンドボックス**: ルートの `Dockerfile`（`golang:1.27-bookworm` → `debian:bookworm-slim` マルチステージ、非 root `tester`、`ca-certificates` 入り、バイナリのみ配置）から `docker build -t n1-test . && docker run --rm -it n1-test` で実機を汚さずに試せる。
+- **依存モジュール**: `github.com/spf13/cobra v1.10.2`（Step 1）、`github.com/Masterminds/semver/v3 v3.5.0`（Step 2）。
+- **バイナリ動作確認用 Docker サンドボックス**: ルートの `Dockerfile`（`golang:1.27-bookworm` → `debian:bookworm-slim` マルチステージ、非 root `tester`、`ca-certificates` + `libatomic1` 入り、バイナリのみ配置）から `docker build -t n1-test . && docker run --rm -it n1-test` で実機を汚さずに試せる（Node.js v26 系は `libatomic.so.1` を必要とするため `libatomic1` を同梱）。
 
 ## 決定事項ログ
 
@@ -50,3 +50,4 @@
 | 2026-12-07 | `n1` / `n1x` の Phase 1 (MVP) 仕様書を `.agent/docs/SPEC.md` に策定（Go + Cobra 等エコシステム、TOML `n1.lock`、`HoistedLinker`＋将来切替可能な `Linker` 分離、`.bin` のみ MVP 対応、`node` シム＋独立 `n1x`、Step 1〜5 マイルストーン） | ユーザーとの要件すり合わせ完了に基づく正式仕様化 |
 | 2026-12-07 | Step 1（`cmd/n1`, `internal/config`, `internal/project`, `internal/cli`）を `/swarm` マルチエージェント体制で実装・レビュー・独立テスト・クロスコンパイル検証まで完了 | 仕様書 §7 Step 1 の完了条件 (DoD) を充足 |
 | 2026-12-07 | `n1 setup` のシェル PATH 自動追記（`--no-modify-path` 抑止付き）、`n1 init [project-name]` のディレクトリ自動作成、およびバイナリ単体検証用 `Dockerfile`（`n1-test`）を追加 | ユーザー要望に基づく UX 強化と隔離サンドボックス検証環境整備 |
+| 2026-12-07 | Step 2（`internal/toolchain` 全モジュール・`n1 use [-g]`・`n1 list`/`ls`・`Dockerfile` へ `libatomic1` 追加）を `/swarm` で実装・レビュー・独立テスト・実 Node.js (`v26.14.0`) Docker 疎通まで完了 | 仕様書 §7 Step 2 の完了条件 (DoD) を充足 |
