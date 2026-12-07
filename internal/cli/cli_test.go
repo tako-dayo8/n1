@@ -1508,7 +1508,130 @@ func TestNodeInstallCommand(t *testing.T) {
 		})
 	}
 
-	t.Run("error cases: missing arg, too many args, blank arg, unknown version", func(t *testing.T) {
+	t.Run("multi-version install downloads all without switching", func(t *testing.T) {
+		mirror := newCLIMockMirror(t)
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		workDir := t.TempDir()
+		isolateToolchainEnv(t, n1Home, mirror.server.URL)
+
+		stdout, stderr, err := executeCmd(cli.Options{WorkDir: workDir}, "node", "install", "22", "20")
+		if err != nil {
+			t.Fatalf("n1 node install 22 20 failed: %v (stderr: %q)", err, stderr)
+		}
+		assertDownloadProgressStderr(t, stderr, "22.11.0")
+		assertDownloadProgressStderr(t, stderr, "20.18.0")
+		if strings.Contains(stdout, "Downloading") {
+			t.Errorf("expected stdout to stay clean of download progress, got %q", stdout)
+		}
+
+		for _, ver := range []string{"22.11.0", "20.18.0"} {
+			nodeBin := expectedInstalledNodeBin(t, n1Home, ver)
+			if _, err := os.Stat(nodeBin); err != nil {
+				t.Fatalf("expected installed node binary %s to exist: %v", nodeBin, err)
+			}
+			wantPrefix := "Installed Node.js v" + ver + " at "
+			if !strings.Contains(stdout, wantPrefix) {
+				t.Errorf("expected stdout to contain %q; got:\n%s", wantPrefix, stdout)
+			}
+		}
+		idx22 := strings.Index(stdout, "Installed Node.js v22.11.0")
+		idx20 := strings.Index(stdout, "Installed Node.js v20.18.0")
+		if idx22 < 0 || idx20 < 0 || idx22 > idx20 {
+			t.Errorf("expected v22.11.0 output before v20.18.0; got:\n%s", stdout)
+		}
+
+		if _, statErr := os.Stat(filepath.Join(workDir, ".node-version")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected .node-version not to be created by multi-version node install, stat err: %v", statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(n1Home, "default-version")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected default-version not to be created by multi-version node install, stat err: %v", statErr)
+		}
+
+		// Cached second run emits empty stderr and prints both versions cleanly.
+		stdout2, stderr2, err := executeCmd(cli.Options{WorkDir: workDir}, "node", "install", "22", "20")
+		if err != nil {
+			t.Fatalf("cached n1 node install 22 20 failed: %v (stderr: %q)", err, stderr2)
+		}
+		if stderr2 != "" {
+			t.Errorf("expected empty stderr on cached multi-version install, got %q", stderr2)
+		}
+		if !strings.Contains(stdout2, "Installed Node.js v22.11.0") || !strings.Contains(stdout2, "Installed Node.js v20.18.0") {
+			t.Errorf("expected cached stdout to contain both versions; got:\n%s", stdout2)
+		}
+	})
+
+	t.Run("deduplicates aliases and duplicate specs resolving to the same version", func(t *testing.T) {
+		mirror := newCLIMockMirror(t)
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		workDir := t.TempDir()
+		isolateToolchainEnv(t, n1Home, mirror.server.URL)
+
+		stdout, stderr, err := executeCmd(cli.Options{WorkDir: workDir}, "node", "install", "22", "lts", " 22 ")
+		if err != nil {
+			t.Fatalf("n1 node install 22 lts failed: %v (stderr: %q)", err, stderr)
+		}
+		assertDownloadProgressStderr(t, stderr, "22.11.0")
+		if count := strings.Count(stderr, "Downloading Node.js v22.11.0"); count != 1 {
+			t.Errorf("expected v22.11.0 to be downloaded once, got %d in stderr:\n%s", count, stderr)
+		}
+		if count := strings.Count(stdout, "Installed Node.js v22.11.0"); count != 1 {
+			t.Errorf("expected Installed Node.js v22.11.0 once in stdout, got %d:\n%s", count, stdout)
+		}
+		nodeBin := expectedInstalledNodeBin(t, n1Home, "22.11.0")
+		if _, err := os.Stat(nodeBin); err != nil {
+			t.Fatalf("expected installed node binary %s to exist: %v", nodeBin, err)
+		}
+	})
+
+	t.Run("blank arg in multi-arg list fails upfront with 0 HTTP requests", func(t *testing.T) {
+		mirror := newCLIMockMirror(t)
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		workDir := t.TempDir()
+		isolateToolchainEnv(t, n1Home, mirror.server.URL)
+
+		stdout, stderr, err := executeCmd(cli.Options{WorkDir: workDir}, "node", "install", "22", "   ")
+		if err == nil {
+			t.Fatal("expected error for n1 node install 22 \"   \", got nil")
+		}
+		if hits := mirror.totalHits.Load(); hits != 0 {
+			t.Errorf("expected 0 HTTP requests on upfront validation failure, got %d", hits)
+		}
+		if stdout != "" {
+			t.Errorf("expected empty stdout on upfront validation failure, got %q", stdout)
+		}
+		if stderr != "" {
+			t.Errorf("expected empty stderr on upfront validation failure, got %q", stderr)
+		}
+		if _, statErr := os.Stat(expectedInstalledNodeBin(t, n1Home, "22.11.0")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected v22.11.0 not to be installed when later arg is blank, stat err: %v", statErr)
+		}
+	})
+
+	t.Run("unknown version in multi-arg list returns error naming the failing spec", func(t *testing.T) {
+		mirror := newCLIMockMirror(t)
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		workDir := t.TempDir()
+		isolateToolchainEnv(t, n1Home, mirror.server.URL)
+
+		_, _, err := executeCmd(cli.Options{WorkDir: workDir}, "node", "install", "22", "99")
+		if err == nil {
+			t.Fatal("expected error for n1 node install 22 99, got nil")
+		}
+		if !strings.Contains(err.Error(), "99") {
+			t.Errorf("expected error to name failing spec \"99\", got: %v", err)
+		}
+		if !errors.Is(err, toolchain.ErrVersionNotFound) {
+			t.Errorf("expected error wrapping toolchain.ErrVersionNotFound, got: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(workDir, ".node-version")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected .node-version not to exist on error, stat err: %v", statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(n1Home, "default-version")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected default-version not to exist on error, stat err: %v", statErr)
+		}
+	})
+
+	t.Run("error cases: missing arg, blank arg, unknown version", func(t *testing.T) {
 		mirror := newCLIMockMirror(t)
 		n1Home := filepath.Join(t.TempDir(), "n1-home")
 		workDir := t.TempDir()
@@ -1520,7 +1643,6 @@ func TestNodeInstallCommand(t *testing.T) {
 		}{
 			{name: "missing arg", args: []string{"node", "install"}},
 			{name: "missing arg via alias i", args: []string{"node", "i"}},
-			{name: "too many args", args: []string{"node", "install", "20", "22"}},
 			{name: "empty arg", args: []string{"node", "install", ""}},
 			{name: "whitespace arg", args: []string{"node", "install", "   "}},
 			{name: "unknown exact version", args: []string{"node", "install", "99.99.99"}},
@@ -2013,6 +2135,38 @@ func TestBinaryE2E(t *testing.T) {
 			if strings.TrimSpace(badErr) == "" {
 				t.Errorf("expected non-empty stderr for n1 %v", args)
 			}
+		}
+	})
+
+	t.Run("n1 node install 22 20 installs multiple versions end-to-end against local mock mirror", func(t *testing.T) {
+		mirror := newCLIMockMirror(t)
+		multiN1Home := filepath.Join(t.TempDir(), "e2e-multi-node-install-home")
+		multiHome := t.TempDir()
+		projDir := t.TempDir()
+
+		stdout, stderr, code := runBinaryWithMirror(t, binPath, projDir, multiN1Home, multiHome, bashShell, mirror.server.URL, "node", "install", "22", "20")
+		if code != 0 {
+			t.Fatalf("n1 node install 22 20 exit code = %d, want 0 (stderr: %q)", code, stderr)
+		}
+		assertDownloadProgressStderr(t, stderr, "22.11.0")
+		assertDownloadProgressStderr(t, stderr, "20.18.0")
+		if strings.Contains(stdout, "Downloading") {
+			t.Errorf("expected n1 node install 22 20 stdout to stay clean of progress; got:\n%s", stdout)
+		}
+		for _, ver := range []string{"22.11.0", "20.18.0"} {
+			if !strings.Contains(stdout, "Installed Node.js v"+ver) {
+				t.Errorf("expected stdout to contain Installed Node.js v%s; got:\n%s", ver, stdout)
+			}
+			nodeBin := expectedInstalledNodeBin(t, multiN1Home, ver)
+			if _, err := os.Stat(nodeBin); err != nil {
+				t.Fatalf("expected installed node binary %s to exist: %v", nodeBin, err)
+			}
+		}
+		if _, statErr := os.Stat(filepath.Join(projDir, ".node-version")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected n1 node install 22 20 not to create .node-version, stat err: %v", statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(multiN1Home, "default-version")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected n1 node install 22 20 not to create default-version, stat err: %v", statErr)
 		}
 	})
 
