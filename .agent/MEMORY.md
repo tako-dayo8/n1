@@ -51,3 +51,4 @@
 | 2026-12-07 | Step 1（`cmd/n1`, `internal/config`, `internal/project`, `internal/cli`）を `/swarm` マルチエージェント体制で実装・レビュー・独立テスト・クロスコンパイル検証まで完了 | 仕様書 §7 Step 1 の完了条件 (DoD) を充足 |
 | 2026-12-07 | `n1 setup` のシェル PATH 自動追記（`--no-modify-path` 抑止付き）、`n1 init [project-name]` のディレクトリ自動作成、およびバイナリ単体検証用 `Dockerfile`（`n1-test`）を追加 | ユーザー要望に基づく UX 強化と隔離サンドボックス検証環境整備 |
 | 2026-12-07 | Step 2（`internal/toolchain` 全モジュール・`n1 use [-g]`・`n1 list`/`ls`・`Dockerfile` へ `libatomic1` 追加）を `/swarm` で実装・レビュー・独立テスト・実 Node.js (`v26.14.0`) Docker 疎通まで完了 | 仕様書 §7 Step 2 の完了条件 (DoD) を充足 |
+| 2026-12-07 | `n1 list` を案B（`Installed:` / `Available:` セクション分割＋`--installed`/`--lts`/`--all`）へ拡張し、`n1 install <version>` で切替なし Node.js ダウンロードに対応（引数なし `n1 install` は Step 4 依存インストールを維持） | ユーザーとの仕様調整に基づく UX 改善 |
