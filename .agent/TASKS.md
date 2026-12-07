@@ -8,7 +8,6 @@
 
 ## 未着手 (Todo)
 
-- [ ] Step 1: CLI 骨格・`N1_HOME` 設定・ディレクトリ初期化・`n1 init` の実装（`cmd/n1`, `internal/config`, `internal/cli`, `internal/project`）
 - [ ] Step 2: Node.js Toolchain 管理（index 取得・SHA-256 検証・展開・優先順位自動検出・`n1 use` / `n1 list`）
 - [ ] Step 3: 透過シム基盤（`n1 setup` での `node` / `n1x` 配置、`argv[0]` ディスパッチ、プロセス置換）
 - [ ] Step 4: パッケージ管理コア（Registry / Resolver / TOML `n1.lock` / Store / `HoistedLinker` / `.bin` 生成 / `n1 add`, `install`, `remove`）
@@ -22,3 +21,4 @@
 - [x] コミットメッセージ規約のルール化およびプッシュ (2026-12-07)
 - [x] コーディング時のマルチエージェント開発体制ルール策定および `.agent/docs/coding-workflow.md` 作成 (2026-12-07)
 - [x] Phase 1 (MVP) 要件定義・設計仕様書 `.agent/docs/SPEC.md` の策定 (2026-12-07)
+- [x] Step 1: CLI 骨格・`N1_HOME` 設定・ディレクトリ初期化・`n1 init` の実装および独立テスト・統合ゲート通過 (2026-12-07)
