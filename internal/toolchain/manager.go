@@ -12,10 +12,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Masterminds/semver/v3"
 	"github.com/tako-dayo8/n1/internal/config"
 )
 
-const defaultHTTPTimeout = 5 * time.Minute
+const (
+	defaultHTTPTimeout = 5 * time.Minute
+
+	// MinDefaultAvailableMajor is the minimum Node.js major version included in
+	// the default latest-per-major available list.
+	MinDefaultAvailableMajor = 18
+)
 
 // Manager orchestrates Node.js toolchain discovery, resolution, installation,
 // and version pinning under an n1 configuration.
@@ -44,6 +51,32 @@ type ActiveResolution struct {
 	Dir        string
 	NodeBin    string
 	BinDir     string
+}
+
+// ListOptions controls filtering and network behavior for Manager.List.
+type ListOptions struct {
+	InstalledOnly bool
+	LTSOnly       bool
+	All           bool
+}
+
+// ListItem represents an installed or available Node.js release returned by Manager.List.
+type ListItem struct {
+	Version      string
+	LTS          LTSName
+	Installed    bool
+	Active       bool
+	ActiveSource VersionSource
+}
+
+// ListResult contains sectioned installed and available Node.js versions along
+// with active version resolution and offline status.
+type ListResult struct {
+	Installed  []ListItem
+	Available  []ListItem
+	Active     *ActiveResolution
+	Offline    bool
+	OfflineErr error
 }
 
 // NewManager constructs a Manager with default HTTP client timeout and current platform.
@@ -203,6 +236,196 @@ func (m *Manager) ListInstalled() ([]InstalledVersion, error) {
 	})
 
 	return installed, nil
+}
+
+// FetchReleases retrieves the Node.js release index using the manager's mirror
+// and index cache settings.
+func (m *Manager) FetchReleases(ctx context.Context, forceRefresh bool) ([]Release, error) {
+	if err := m.requireConfig(); err != nil {
+		return nil, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return FetchIndex(ctx, m.httpClient(), m.Config.NodeMirror, m.Config.NodeIndexCacheFile(), forceRefresh)
+}
+
+// List returns locally installed Node.js versions and (unless opts.InstalledOnly
+// is set) available remote releases formatted according to opts.
+func (m *Manager) List(ctx context.Context, startDir string, opts ListOptions) (*ListResult, error) {
+	if err := m.requireConfig(); err != nil {
+		return nil, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	installed, err := m.ListInstalled()
+	if err != nil {
+		return nil, err
+	}
+
+	res := &ListResult{}
+
+	var (
+		releases []Release
+		active   *ActiveResolution
+	)
+
+	if opts.InstalledOnly {
+		if cachePath := m.Config.NodeIndexCacheFile(); cachePath != "" {
+			if cached, readErr := readCachedIndex(cachePath); readErr == nil {
+				releases = cached
+			}
+		}
+		active = m.resolveActiveOffline(startDir, releases)
+	} else {
+		fetched, fetchErr := m.FetchReleases(ctx, false)
+		if fetchErr != nil {
+			res.Offline = true
+			res.OfflineErr = fetchErr
+			active = m.resolveActiveOffline(startDir, nil)
+		} else {
+			releases = fetched
+			active = m.resolveActiveOffline(startDir, releases)
+			if active == nil {
+				if resolved, activeErr := m.ResolveActive(ctx, startDir); activeErr == nil {
+					active = resolved
+				}
+			}
+		}
+	}
+
+	res.Active = active
+
+	ltsByVersion := make(map[string]LTSName, len(releases))
+	for _, r := range releases {
+		clean := r.CleanVersion()
+		if clean != "" && r.LTS.IsLTS() {
+			ltsByVersion[clean] = r.LTS
+		}
+	}
+
+	for _, item := range installed {
+		lts := ltsByVersion[item.Version]
+		if opts.LTSOnly && !lts.IsLTS() {
+			continue
+		}
+		li := ListItem{
+			Version:   item.Version,
+			LTS:       lts,
+			Installed: true,
+		}
+		if active != nil && active.Version == item.Version {
+			li.Active = true
+			li.ActiveSource = active.Source
+		}
+		res.Installed = append(res.Installed, li)
+	}
+
+	if !opts.InstalledOnly && !res.Offline {
+		installedSet := make(map[string]struct{}, len(installed))
+		for _, item := range installed {
+			installedSet[item.Version] = struct{}{}
+		}
+
+		sortedReleases := make([]Release, len(releases))
+		copy(sortedReleases, releases)
+		sort.Slice(sortedReleases, func(i, j int) bool {
+			return CompareVersions(sortedReleases[i].CleanVersion(), sortedReleases[j].CleanVersion()) > 0
+		})
+
+		seenMajor := make(map[uint64]bool)
+		seenAll := make(map[string]bool)
+
+		for _, r := range sortedReleases {
+			if opts.LTSOnly && !r.LTS.IsLTS() {
+				continue
+			}
+			clean := r.CleanVersion()
+			if clean == "" {
+				continue
+			}
+
+			if opts.All {
+				if _, isInstalled := installedSet[clean]; isInstalled {
+					continue
+				}
+				if seenAll[clean] {
+					continue
+				}
+				seenAll[clean] = true
+				res.Available = append(res.Available, ListItem{
+					Version:   clean,
+					LTS:       r.LTS,
+					Installed: false,
+				})
+				continue
+			}
+
+			v, parseErr := semver.NewVersion(clean)
+			if parseErr != nil {
+				continue
+			}
+			major := v.Major()
+			if major < MinDefaultAvailableMajor {
+				continue
+			}
+			if seenMajor[major] {
+				continue
+			}
+			seenMajor[major] = true
+			if _, isInstalled := installedSet[clean]; isInstalled {
+				continue
+			}
+			res.Available = append(res.Available, ListItem{
+				Version:   clean,
+				LTS:       r.LTS,
+				Installed: false,
+			})
+		}
+	}
+
+	return res, nil
+}
+
+func (m *Manager) resolveActiveOffline(startDir string, cachedReleases []Release) *ActiveResolution {
+	detected, err := DetectVersionSpec(startDir, m.Config.DefaultVersionFile())
+	if err != nil {
+		return nil
+	}
+
+	var ver string
+	if exact, ok := NormalizeExactVersion(detected.Spec); ok {
+		ver = exact
+	} else if len(cachedReleases) > 0 {
+		rel, resolveErr := ResolveVersion(detected.Spec, cachedReleases)
+		if resolveErr != nil {
+			return nil
+		}
+		ver = rel.CleanVersion()
+	} else {
+		return nil
+	}
+
+	installed, found, err := m.InstalledPath(ver)
+	if err != nil {
+		return nil
+	}
+
+	res := &ActiveResolution{
+		Version:    ver,
+		Spec:       detected.Spec,
+		Source:     detected.Source,
+		SourcePath: detected.SourcePath,
+		Installed:  found,
+	}
+	if found {
+		res.Dir = installed.Dir
+		res.NodeBin = installed.NodeBin
+		res.BinDir = installed.BinDir
+	}
+	return res
 }
 
 func (m *Manager) resolveFromIndex(ctx context.Context, spec string) (*Release, error) {

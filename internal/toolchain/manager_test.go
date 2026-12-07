@@ -923,3 +923,366 @@ func TestManager_EnsureActive(t *testing.T) {
 		}
 	})
 }
+
+func mgrListTestReleases() []mgrMockRelease {
+	return []mgrMockRelease{
+		{Version: "v23.1.0", Date: "2024-11-01", LTS: false},
+		{Version: "v23.0.0", Date: "2024-10-16", LTS: false},
+		{Version: "v22.11.0", Date: "2024-10-29", LTS: "Jod"},
+		{Version: "v22.10.0", Date: "2024-10-16", LTS: false},
+		{Version: "v20.18.0", Date: "2024-10-03", LTS: "Iron"},
+		{Version: "v20.17.0", Date: "2024-08-22", LTS: "Iron"},
+		{Version: "v18.20.4", Date: "2024-07-08", LTS: "Hydrogen"},
+		{Version: "v18.20.3", Date: "2024-05-15", LTS: "Hydrogen"},
+		{Version: "v16.20.2", Date: "2023-08-08", LTS: "Gallium"},
+		{Version: "v14.21.3", Date: "2023-02-16", LTS: "Fermium"},
+	}
+}
+
+func listItemVersions(items []toolchain.ListItem) []string {
+	out := make([]string, len(items))
+	for i, item := range items {
+		out[i] = item.Version
+	}
+	return out
+}
+
+func assertStringSliceEqual(t *testing.T, label string, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s = %v (len %d), want %v (len %d)", label, got, len(got), want, len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("%s[%d] = %q, want %q (full got=%v, want=%v)", label, i, got[i], want[i], got, want)
+		}
+	}
+}
+
+func TestManager_FetchReleases(t *testing.T) {
+	t.Run("fetches index, uses fresh cache when forceRefresh is false, and refreshes when true", func(t *testing.T) {
+		platform := toolchain.CurrentPlatform()
+		initial := []mgrMockRelease{
+			{Version: "v22.11.0", Date: "2024-10-29", LTS: "Jod"},
+			{Version: "v20.18.0", Date: "2024-10-03", LTS: "Iron"},
+		}
+		mirror := newMgrMockMirror(t, platform, initial)
+		cfg := mgrNewIsolatedConfig(t, mirror.URL())
+		mgr := toolchain.NewManager(cfg)
+
+		releases, err := mgr.FetchReleases(context.Background(), false)
+		if err != nil {
+			t.Fatalf("FetchReleases(false) error = %v", err)
+		}
+		if len(releases) != 2 {
+			t.Fatalf("len(releases) = %d, want 2", len(releases))
+		}
+		if mirror.indexHits.Load() != 1 {
+			t.Errorf("indexHits = %d, want 1", mirror.indexHits.Load())
+		}
+
+		// Second call with forceRefresh=false hits fresh cache with 0 additional HTTP requests.
+		releases2, err := mgr.FetchReleases(context.Background(), false)
+		if err != nil {
+			t.Fatalf("second FetchReleases(false) error = %v", err)
+		}
+		if len(releases2) != 2 {
+			t.Fatalf("len(releases2) = %d, want 2", len(releases2))
+		}
+		if mirror.indexHits.Load() != 1 {
+			t.Errorf("expected cached fetch with indexHits=1, got %d", mirror.indexHits.Load())
+		}
+
+		// Publish new release and force refresh.
+		mirror.addRelease(mgrMockRelease{
+			Version: "v23.1.0",
+			Date:    "2024-11-01",
+			LTS:     false,
+		}, `"v2"`)
+
+		releases3, err := mgr.FetchReleases(context.Background(), true)
+		if err != nil {
+			t.Fatalf("FetchReleases(true) error = %v", err)
+		}
+		if len(releases3) != 3 {
+			t.Fatalf("len(releases3) = %d, want 3", len(releases3))
+		}
+		if mirror.indexHits.Load() != 2 {
+			t.Errorf("expected forceRefresh to hit mirror (indexHits=2), got %d", mirror.indexHits.Load())
+		}
+	})
+
+	t.Run("returns error when mirror is unreachable and no cache exists", func(t *testing.T) {
+		cfg := mgrNewIsolatedConfig(t, mgrUnreachableMirrorURL(t))
+		mgr := toolchain.NewManager(cfg)
+
+		if _, err := mgr.FetchReleases(context.Background(), false); err == nil {
+			t.Fatal("expected error from unreachable mirror, got nil")
+		}
+	})
+
+	t.Run("returns error when manager config is nil", func(t *testing.T) {
+		var mgr toolchain.Manager
+		if _, err := mgr.FetchReleases(context.Background(), false); err == nil {
+			t.Fatal("expected error for nil config, got nil")
+		}
+	})
+}
+
+func TestManager_List(t *testing.T) {
+	t.Run("default list sorts installed newest-first with active/LTS metadata and shows latest per major >= 18", func(t *testing.T) {
+		platform := toolchain.CurrentPlatform()
+		mirror := newMgrMockMirror(t, platform, mgrListTestReleases())
+		cfg := mgrNewIsolatedConfig(t, mirror.URL())
+		mgr := toolchain.NewManager(cfg)
+		workDir := t.TempDir()
+
+		// Install:
+		// - 22.11.0 (latest patch of major 22, LTS Jod) -> major 22 must NOT leak 22.10.0 into Available
+		// - 20.17.0 (older patch of major 20, LTS Iron) -> newer 20.18.0 MUST appear in Available
+		// - 23.1.0 is NOT installed -> 23.1.0 MUST appear in Available
+		// - 18.20.4 is NOT installed -> 18.20.4 MUST appear in Available
+		// - 16.20.2 & 14.21.3 are < 18 -> MUST be excluded from default Available
+		mgrSeedInstalledToolchain(t, cfg, platform, "20.17.0")
+		mgrSeedInstalledToolchain(t, cfg, platform, "22.11.0")
+
+		if err := os.WriteFile(filepath.Join(workDir, ".node-version"), []byte("22.11.0\n"), 0o644); err != nil {
+			t.Fatalf("write .node-version: %v", err)
+		}
+
+		res, err := mgr.List(context.Background(), workDir, toolchain.ListOptions{})
+		if err != nil {
+			t.Fatalf("List() error = %v", err)
+		}
+		if res.Offline || res.OfflineErr != nil {
+			t.Fatalf("expected online ListResult, got Offline=%v OfflineErr=%v", res.Offline, res.OfflineErr)
+		}
+		if res.Active == nil || res.Active.Version != "22.11.0" || res.Active.Source != toolchain.SourceNodeVersion || !res.Active.Installed {
+			t.Fatalf("res.Active = %+v, want version=22.11.0 source=.node-version installed=true", res.Active)
+		}
+
+		assertStringSliceEqual(t, "Installed versions", listItemVersions(res.Installed), []string{"22.11.0", "20.17.0"})
+
+		// Check metadata on Installed items.
+		if !res.Installed[0].Installed || !res.Installed[0].Active || res.Installed[0].ActiveSource != toolchain.SourceNodeVersion || res.Installed[0].LTS != "Jod" {
+			t.Errorf("Installed[0] = %+v, want Installed=true Active=true Source=.node-version LTS=Jod", res.Installed[0])
+		}
+		if !res.Installed[1].Installed || res.Installed[1].Active || res.Installed[1].ActiveSource != "" || res.Installed[1].LTS != "Iron" {
+			t.Errorf("Installed[1] = %+v, want Installed=true Active=false Source=\"\" LTS=Iron", res.Installed[1])
+		}
+
+		// Available: 23.1.0, 20.18.0 (newer patch for installed 20.17.0), 18.20.4.
+		// Excludes 22.11.0 (installed), 22.10.0 (older patch of installed latest major 22), 23.0.0, 20.17.0, 18.20.3, 16.20.2, 14.21.3.
+		assertStringSliceEqual(t, "Available versions", listItemVersions(res.Available), []string{"23.1.0", "20.18.0", "18.20.4"})
+
+		if res.Available[0].Installed || res.Available[0].LTS.IsLTS() {
+			t.Errorf("Available[0] = %+v, want Installed=false non-LTS", res.Available[0])
+		}
+		if res.Available[1].Installed || res.Available[1].LTS != "Iron" {
+			t.Errorf("Available[1] = %+v, want Installed=false LTS=Iron", res.Available[1])
+		}
+		if res.Available[2].Installed || res.Available[2].LTS != "Hydrogen" {
+			t.Errorf("Available[2] = %+v, want Installed=false LTS=Hydrogen", res.Available[2])
+		}
+	})
+
+	t.Run("InstalledOnly makes zero HTTP requests and skips Available", func(t *testing.T) {
+		platform := toolchain.CurrentPlatform()
+		mirror := newMgrMockMirror(t, platform, mgrListTestReleases())
+		cfg := mgrNewIsolatedConfig(t, mirror.URL())
+		mgr := toolchain.NewManager(cfg)
+		workDir := t.TempDir()
+
+		mgrSeedInstalledToolchain(t, cfg, platform, "18.20.4")
+		mgrSeedInstalledToolchain(t, cfg, platform, "22.11.0")
+		if err := os.WriteFile(filepath.Join(workDir, ".node-version"), []byte("18.20.4\n"), 0o644); err != nil {
+			t.Fatalf("write .node-version: %v", err)
+		}
+
+		res, err := mgr.List(context.Background(), workDir, toolchain.ListOptions{InstalledOnly: true})
+		if err != nil {
+			t.Fatalf("List(InstalledOnly) error = %v", err)
+		}
+		if mirror.totalHits.Load() != 0 {
+			t.Errorf("expected 0 HTTP requests for InstalledOnly, got %d", mirror.totalHits.Load())
+		}
+		if res.Offline || res.OfflineErr != nil {
+			t.Errorf("expected Offline=false OfflineErr=nil for InstalledOnly, got Offline=%v err=%v", res.Offline, res.OfflineErr)
+		}
+		if len(res.Available) != 0 {
+			t.Errorf("expected empty Available for InstalledOnly, got %+v", res.Available)
+		}
+		assertStringSliceEqual(t, "Installed versions", listItemVersions(res.Installed), []string{"22.11.0", "18.20.4"})
+		if res.Installed[0].Active {
+			t.Errorf("expected 22.11.0 not active, got %+v", res.Installed[0])
+		}
+		if !res.Installed[1].Active || res.Installed[1].ActiveSource != toolchain.SourceNodeVersion {
+			t.Errorf("expected 18.20.4 active from .node-version, got %+v", res.Installed[1])
+		}
+
+		// Also verify against an unreachable mirror (still succeeds with Offline=false).
+		cfgUnreachable := mgrNewIsolatedConfig(t, mgrUnreachableMirrorURL(t))
+		mgrSeedInstalledToolchain(t, cfgUnreachable, platform, "20.18.0")
+		res2, err := toolchain.NewManager(cfgUnreachable).List(context.Background(), workDir, toolchain.ListOptions{InstalledOnly: true})
+		if err != nil {
+			t.Fatalf("List(InstalledOnly, unreachable mirror) error = %v", err)
+		}
+		if res2.Offline || res2.OfflineErr != nil {
+			t.Errorf("expected Offline=false for InstalledOnly with unreachable mirror, got Offline=%v err=%v", res2.Offline, res2.OfflineErr)
+		}
+		assertStringSliceEqual(t, "Installed versions (unreachable mirror)", listItemVersions(res2.Installed), []string{"20.18.0"})
+		if len(res2.Available) != 0 {
+			t.Errorf("expected empty Available, got %+v", res2.Available)
+		}
+	})
+
+	t.Run("InstalledOnly uses existing local index cache for LTS metadata without HTTP requests", func(t *testing.T) {
+		platform := toolchain.CurrentPlatform()
+		mirror := newMgrMockMirror(t, platform, mgrListTestReleases())
+		cfg := mgrNewIsolatedConfig(t, mirror.URL())
+		mgr := toolchain.NewManager(cfg)
+		workDir := t.TempDir()
+
+		// Populate index cache first.
+		if _, err := mgr.FetchReleases(context.Background(), false); err != nil {
+			t.Fatalf("FetchReleases() error = %v", err)
+		}
+		mirror.resetHits()
+
+		mgrSeedInstalledToolchain(t, cfg, platform, "23.1.0")
+		mgrSeedInstalledToolchain(t, cfg, platform, "22.11.0")
+
+		res, err := mgr.List(context.Background(), workDir, toolchain.ListOptions{
+			InstalledOnly: true,
+			LTSOnly:       true,
+		})
+		if err != nil {
+			t.Fatalf("List(InstalledOnly, LTSOnly) error = %v", err)
+		}
+		if mirror.totalHits.Load() != 0 {
+			t.Errorf("expected 0 HTTP requests for InstalledOnly+LTSOnly, got %d", mirror.totalHits.Load())
+		}
+		assertStringSliceEqual(t, "Installed LTS versions", listItemVersions(res.Installed), []string{"22.11.0"})
+		if res.Installed[0].LTS != "Jod" {
+			t.Errorf("Installed[0].LTS = %q, want Jod", res.Installed[0].LTS)
+		}
+		if len(res.Available) != 0 {
+			t.Errorf("expected empty Available, got %+v", res.Available)
+		}
+	})
+
+	t.Run("LTSOnly filters both Installed and Available to LTS releases only", func(t *testing.T) {
+		platform := toolchain.CurrentPlatform()
+		mirror := newMgrMockMirror(t, platform, mgrListTestReleases())
+		cfg := mgrNewIsolatedConfig(t, mirror.URL())
+		mgr := toolchain.NewManager(cfg)
+		workDir := t.TempDir()
+
+		mgrSeedInstalledToolchain(t, cfg, platform, "23.1.0")  // non-LTS -> filtered out
+		mgrSeedInstalledToolchain(t, cfg, platform, "22.11.0") // LTS Jod -> kept
+		mgrSeedInstalledToolchain(t, cfg, platform, "20.17.0") // LTS Iron (older patch) -> kept
+
+		res, err := mgr.List(context.Background(), workDir, toolchain.ListOptions{LTSOnly: true})
+		if err != nil {
+			t.Fatalf("List(LTSOnly) error = %v", err)
+		}
+		if res.Offline {
+			t.Fatalf("expected online result, got Offline=true (%v)", res.OfflineErr)
+		}
+
+		assertStringSliceEqual(t, "Installed LTS", listItemVersions(res.Installed), []string{"22.11.0", "20.17.0"})
+		for _, item := range res.Installed {
+			if !item.LTS.IsLTS() {
+				t.Errorf("expected LTS item in Installed, got %+v", item)
+			}
+		}
+
+		// Available: excludes 23.1.0 (non-LTS), excludes 22.x (latest 22.11.0 installed),
+		// includes 20.18.0 (newer LTS patch) and 18.20.4 (latest major 18 LTS), excludes < 18.
+		assertStringSliceEqual(t, "Available LTS", listItemVersions(res.Available), []string{"20.18.0", "18.20.4"})
+		for _, item := range res.Available {
+			if !item.LTS.IsLTS() {
+				t.Errorf("expected LTS item in Available, got %+v", item)
+			}
+		}
+	})
+
+	t.Run("All includes all non-installed historical patches including < 18 without duplicating installed versions", func(t *testing.T) {
+		platform := toolchain.CurrentPlatform()
+		mirror := newMgrMockMirror(t, platform, mgrListTestReleases())
+		cfg := mgrNewIsolatedConfig(t, mirror.URL())
+		mgr := toolchain.NewManager(cfg)
+		workDir := t.TempDir()
+
+		mgrSeedInstalledToolchain(t, cfg, platform, "22.11.0")
+		mgrSeedInstalledToolchain(t, cfg, platform, "20.17.0")
+
+		res, err := mgr.List(context.Background(), workDir, toolchain.ListOptions{All: true})
+		if err != nil {
+			t.Fatalf("List(All) error = %v", err)
+		}
+		if res.Offline {
+			t.Fatalf("expected online result, got Offline=true (%v)", res.OfflineErr)
+		}
+
+		assertStringSliceEqual(t, "Installed", listItemVersions(res.Installed), []string{"22.11.0", "20.17.0"})
+		wantAvailable := []string{
+			"23.1.0",
+			"23.0.0",
+			"22.10.0",
+			"20.18.0",
+			"18.20.4",
+			"18.20.3",
+			"16.20.2",
+			"14.21.3",
+		}
+		assertStringSliceEqual(t, "Available (All)", listItemVersions(res.Available), wantAvailable)
+
+		// Verify All + LTSOnly combination includes historical LTS patches (< 18 included), excludes non-LTS and installed.
+		resLTSAll, err := mgr.List(context.Background(), workDir, toolchain.ListOptions{All: true, LTSOnly: true})
+		if err != nil {
+			t.Fatalf("List(All, LTSOnly) error = %v", err)
+		}
+		assertStringSliceEqual(t, "Available (All+LTSOnly)", listItemVersions(resLTSAll.Available), []string{
+			"20.18.0",
+			"18.20.4",
+			"18.20.3",
+			"16.20.2",
+			"14.21.3",
+		})
+	})
+
+	t.Run("offline fallback returns Offline=true with OfflineErr and still returns Installed without error", func(t *testing.T) {
+		platform := toolchain.CurrentPlatform()
+		cfg := mgrNewIsolatedConfig(t, mgrUnreachableMirrorURL(t))
+		mgr := toolchain.NewManager(cfg)
+		workDir := t.TempDir()
+
+		mgrSeedInstalledToolchain(t, cfg, platform, "18.20.4")
+		mgrSeedInstalledToolchain(t, cfg, platform, "22.11.0")
+		if err := os.WriteFile(filepath.Join(workDir, ".node-version"), []byte("22.11.0\n"), 0o644); err != nil {
+			t.Fatalf("write .node-version: %v", err)
+		}
+
+		res, err := mgr.List(context.Background(), workDir, toolchain.ListOptions{})
+		if err != nil {
+			t.Fatalf("offline List() error = %v, want nil", err)
+		}
+		if !res.Offline {
+			t.Error("expected res.Offline = true")
+		}
+		if res.OfflineErr == nil {
+			t.Error("expected res.OfflineErr != nil")
+		}
+		if len(res.Available) != 0 {
+			t.Errorf("expected empty Available when offline, got %+v", res.Available)
+		}
+		assertStringSliceEqual(t, "Installed (offline)", listItemVersions(res.Installed), []string{"22.11.0", "18.20.4"})
+		if !res.Installed[0].Active || res.Installed[0].ActiveSource != toolchain.SourceNodeVersion {
+			t.Errorf("expected Installed[0] active from .node-version, got %+v", res.Installed[0])
+		}
+		if res.Active == nil || res.Active.Version != "22.11.0" || !res.Active.Installed {
+			t.Errorf("res.Active = %+v, want version=22.11.0 installed=true", res.Active)
+		}
+	})
+}

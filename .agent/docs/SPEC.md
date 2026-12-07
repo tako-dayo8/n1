@@ -121,7 +121,8 @@
 | :--- | :--- |
 | `n1 use <version>` | 指定バージョンを解決し、未インストールなら取得・検証・展開する。カレントディレクトリの `.node-version` に解決済み厳密バージョン（例: `22.11.0`）を書き込む。 |
 | `n1 use -g <version>` / `--global` | 上記と同様に取得・展開し、`~/.n1/default-version` を更新する。 |
-| `n1 list` (`n1 ls`) | `~/.n1/toolchains/` にインストール済みの Node バージョン一覧をソート表示し、現在アクティブなバージョンとその解決元（例: `.node-version`, `default`, `engines.node`）をハイライト表示する。 |
+| `n1 node install <version>` (`n1 node i <version>`) | 指定された Node.js バージョンを解決して取得・検証・展開するが、`.node-version` や `~/.n1/default-version` は書き換えない（事前ダウンロード専用）。 |
+| `n1 list` (`n1 ls`) `[--installed] [--lts] [--all]` | セクション分割表示（`Installed:` / `Available (latest per major):`）。`Installed:` にローカル導入済み一覧とアクティブ表示（`* v<ver> (active: <source>)`）および LTS 名を表示し、`Available:` に未導入のダウンロード可能版（デフォルトは v18 以降の各メジャー最新、重複除外）を表示する。`--installed` でローカルのみ、`--lts` で LTS のみ、`--all` で過去の全パッチ版を表示。オフライン時はローカル分を表示しつつオフライン注記を出す。 |
 | `n1 setup [--no-modify-path]` | `~/.n1` の必要ディレクトリを作成し、`~/.n1/bin/` にシム（`node`, `n1x`、Step 3）を配置する。ユーザーのシェル（`bash` / `zsh` / `fish` / POSIX `.profile`、Windows はユーザー環境変数 `Path`）へ `~/.n1/bin` の PATH 設定を冪等に自動追記する（`--no-modify-path` 指定時は手動案内のみ表示）。 |
 
 ---

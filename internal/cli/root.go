@@ -60,6 +60,7 @@ func NewRootCmd(opts Options) *cobra.Command {
 		newInitCmd(opts),
 		newUseCmd(opts),
 		newListCmd(opts),
+		newNodeCmd(),
 		newAddCmd(),
 		newInstallCmd(),
 		newRemoveCmd(),

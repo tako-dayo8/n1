@@ -70,6 +70,7 @@ func TestRootHelp(t *testing.T) {
 		"setup",
 		"use",
 		"list",
+		"node",
 		"init",
 		"add",
 		"install",
@@ -673,8 +674,10 @@ func newCLIMockMirror(t *testing.T) *cliMockMirror {
 	releases := []cliMockRelease{
 		{Version: "v23.1.0", Date: "2024-11-01", LTS: false},
 		{Version: "v22.11.0", Date: "2024-10-29", LTS: "Jod"},
+		{Version: "v22.10.0", Date: "2024-10-16", LTS: false},
 		{Version: "v20.18.0", Date: "2024-10-03", LTS: "Iron"},
 		{Version: "v18.20.4", Date: "2024-07-08", LTS: "Hydrogen"},
+		{Version: "v16.20.2", Date: "2023-08-08", LTS: "Gallium"},
 	}
 
 	archives := make(map[string][]byte, len(releases))
@@ -984,7 +987,27 @@ func TestUseCommand(t *testing.T) {
 }
 
 func TestListCommand(t *testing.T) {
-	t.Run("empty state prints helpful message", func(t *testing.T) {
+	t.Run("empty state online shows Plan B Installed (none) and Available (latest per major)", func(t *testing.T) {
+		mirror := newCLIMockMirror(t)
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		workDir := t.TempDir()
+		isolateToolchainEnv(t, n1Home, mirror.server.URL)
+
+		stdout, stderr, err := executeCmd(cli.Options{WorkDir: workDir}, "list")
+		if err != nil {
+			t.Fatalf("n1 list failed: %v (stderr: %q)", err, stderr)
+		}
+		if stderr != "" {
+			t.Errorf("expected empty stderr, got %q", stderr)
+		}
+
+		want := "Installed:\n  (none)\n\nAvailable (latest per major):\n  v23.1.0\n  v22.11.0   (LTS: Jod)\n  v20.18.0   (LTS: Iron)\n  v18.20.4   (LTS: Hydrogen)\n"
+		if stdout != want {
+			t.Errorf("n1 list output =\n%q\nwant:\n%q", stdout, want)
+		}
+	})
+
+	t.Run("empty state offline shows Installed (none) and offline note", func(t *testing.T) {
 		n1Home := filepath.Join(t.TempDir(), "n1-home")
 		workDir := t.TempDir()
 		isolateToolchainEnv(t, n1Home, unreachableMirrorURL(t))
@@ -996,24 +1019,23 @@ func TestListCommand(t *testing.T) {
 		if stderr != "" {
 			t.Errorf("expected empty stderr, got %q", stderr)
 		}
-		if !strings.Contains(stdout, "No Node.js versions installed") {
-			t.Errorf("expected empty state message; got:\n%s", stdout)
-		}
-		if !strings.Contains(stdout, "n1 use") {
-			t.Errorf("expected empty state message to suggest n1 use; got:\n%s", stdout)
+
+		want := "Installed:\n  (none)\n\nAvailable:\n  (offline: unable to fetch remote versions)\n"
+		if stdout != want {
+			t.Errorf("offline empty n1 list output =\n%q\nwant:\n%q", stdout, want)
 		}
 	})
 
-	t.Run("lists multiple installed versions newest-first with active highlight and ls alias", func(t *testing.T) {
+	t.Run("lists installed newest-first with active and LTS annotations, Available latest per major, and ls alias", func(t *testing.T) {
+		mirror := newCLIMockMirror(t)
 		n1Home := filepath.Join(t.TempDir(), "n1-home")
 		workDir := t.TempDir()
-		isolateToolchainEnv(t, n1Home, unreachableMirrorURL(t))
+		isolateToolchainEnv(t, n1Home, mirror.server.URL)
 
-		seedInstalledNode(t, n1Home, "18.20.4")
-		seedInstalledNode(t, n1Home, "22.11.0")
 		seedInstalledNode(t, n1Home, "20.18.0")
+		seedInstalledNode(t, n1Home, "22.11.0")
 
-		if err := os.WriteFile(filepath.Join(workDir, ".node-version"), []byte("20.18.0\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(workDir, ".node-version"), []byte("22.11.0\n"), 0o644); err != nil {
 			t.Fatalf("write .node-version: %v", err)
 		}
 
@@ -1025,7 +1047,7 @@ func TestListCommand(t *testing.T) {
 			t.Errorf("expected empty stderr, got %q", stderrList)
 		}
 
-		want := "  v22.11.0\n* v20.18.0 (active: .node-version)\n  v18.20.4\n"
+		want := "Installed:\n* v22.11.0   (active: .node-version, LTS: Jod)\n  v20.18.0   (LTS: Iron)\n\nAvailable (latest per major):\n  v23.1.0\n  v18.20.4   (LTS: Hydrogen)\n"
 		if stdoutList != want {
 			t.Errorf("n1 list output =\n%q\nwant:\n%q", stdoutList, want)
 		}
@@ -1042,7 +1064,123 @@ func TestListCommand(t *testing.T) {
 		}
 	})
 
-	t.Run("shows uninstalled active version notice when pinned version is missing", func(t *testing.T) {
+	t.Run("Available (latest per major) shows (none) when all majors >= 18 are installed", func(t *testing.T) {
+		mirror := newCLIMockMirror(t)
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		workDir := t.TempDir()
+		isolateToolchainEnv(t, n1Home, mirror.server.URL)
+
+		for _, ver := range []string{"23.1.0", "22.11.0", "20.18.0", "18.20.4"} {
+			seedInstalledNode(t, n1Home, ver)
+		}
+
+		stdout, stderr, err := executeCmd(cli.Options{WorkDir: workDir}, "list")
+		if err != nil {
+			t.Fatalf("n1 list failed: %v (stderr: %q)", err, stderr)
+		}
+		if stderr != "" {
+			t.Errorf("expected empty stderr, got %q", stderr)
+		}
+		if !strings.Contains(stdout, "Available (latest per major):\n  (none)\n") {
+			t.Errorf("expected Available (latest per major): (none); got:\n%s", stdout)
+		}
+	})
+
+	t.Run("--installed makes zero HTTP requests and omits Available section", func(t *testing.T) {
+		mirror := newCLIMockMirror(t)
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		workDir := t.TempDir()
+		isolateToolchainEnv(t, n1Home, mirror.server.URL)
+
+		seedInstalledNode(t, n1Home, "18.20.4")
+		seedInstalledNode(t, n1Home, "22.11.0")
+		seedInstalledNode(t, n1Home, "20.18.0")
+		if err := os.WriteFile(filepath.Join(workDir, ".node-version"), []byte("20.18.0\n"), 0o644); err != nil {
+			t.Fatalf("write .node-version: %v", err)
+		}
+
+		stdout, stderr, err := executeCmd(cli.Options{WorkDir: workDir}, "list", "--installed")
+		if err != nil {
+			t.Fatalf("n1 list --installed failed: %v (stderr: %q)", err, stderr)
+		}
+		if stderr != "" {
+			t.Errorf("expected empty stderr, got %q", stderr)
+		}
+		if mirror.totalHits.Load() != 0 {
+			t.Errorf("expected 0 HTTP hits for --installed, got %d", mirror.totalHits.Load())
+		}
+
+		want := "Installed:\n  v22.11.0\n* v20.18.0   (active: .node-version)\n  v18.20.4\n"
+		if stdout != want {
+			t.Errorf("n1 list --installed output =\n%q\nwant:\n%q", stdout, want)
+		}
+		if strings.Contains(stdout, "Available") {
+			t.Errorf("expected no Available section with --installed; got:\n%s", stdout)
+		}
+	})
+
+	t.Run("--lts filters both Installed and Available to LTS releases only", func(t *testing.T) {
+		mirror := newCLIMockMirror(t)
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		workDir := t.TempDir()
+		isolateToolchainEnv(t, n1Home, mirror.server.URL)
+
+		seedInstalledNode(t, n1Home, "23.1.0")  // non-LTS -> filtered out
+		seedInstalledNode(t, n1Home, "22.11.0") // LTS Jod -> kept
+		if err := os.WriteFile(filepath.Join(workDir, ".node-version"), []byte("22.11.0\n"), 0o644); err != nil {
+			t.Fatalf("write .node-version: %v", err)
+		}
+
+		stdout, stderr, err := executeCmd(cli.Options{WorkDir: workDir}, "list", "--lts")
+		if err != nil {
+			t.Fatalf("n1 list --lts failed: %v (stderr: %q)", err, stderr)
+		}
+		if stderr != "" {
+			t.Errorf("expected empty stderr, got %q", stderr)
+		}
+
+		want := "Installed:\n* v22.11.0   (active: .node-version, LTS: Jod)\n\nAvailable (latest per major):\n  v20.18.0   (LTS: Iron)\n  v18.20.4   (LTS: Hydrogen)\n"
+		if stdout != want {
+			t.Errorf("n1 list --lts output =\n%q\nwant:\n%q", stdout, want)
+		}
+	})
+
+	t.Run("--all shows Available (all) including historical patches and < 18 without duplicating installed", func(t *testing.T) {
+		mirror := newCLIMockMirror(t)
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		workDir := t.TempDir()
+		isolateToolchainEnv(t, n1Home, mirror.server.URL)
+
+		seedInstalledNode(t, n1Home, "22.11.0")
+		if err := os.WriteFile(filepath.Join(workDir, ".node-version"), []byte("22.11.0\n"), 0o644); err != nil {
+			t.Fatalf("write .node-version: %v", err)
+		}
+
+		stdout, stderr, err := executeCmd(cli.Options{WorkDir: workDir}, "list", "--all")
+		if err != nil {
+			t.Fatalf("n1 list --all failed: %v (stderr: %q)", err, stderr)
+		}
+		if stderr != "" {
+			t.Errorf("expected empty stderr, got %q", stderr)
+		}
+
+		want := "Installed:\n* v22.11.0   (active: .node-version, LTS: Jod)\n\nAvailable (all):\n  v23.1.0\n  v22.10.0\n  v20.18.0   (LTS: Iron)\n  v18.20.4   (LTS: Hydrogen)\n  v16.20.2   (LTS: Gallium)\n"
+		if stdout != want {
+			t.Errorf("n1 list --all output =\n%q\nwant:\n%q", stdout, want)
+		}
+
+		// Also verify --all --lts filters to all LTS patches including < 18.
+		stdoutLTSAll, stderrLTSAll, err := executeCmd(cli.Options{WorkDir: workDir}, "list", "--all", "--lts")
+		if err != nil {
+			t.Fatalf("n1 list --all --lts failed: %v (stderr: %q)", err, stderrLTSAll)
+		}
+		wantLTSAll := "Installed:\n* v22.11.0   (active: .node-version, LTS: Jod)\n\nAvailable (all):\n  v20.18.0   (LTS: Iron)\n  v18.20.4   (LTS: Hydrogen)\n  v16.20.2   (LTS: Gallium)\n"
+		if stdoutLTSAll != wantLTSAll {
+			t.Errorf("n1 list --all --lts output =\n%q\nwant:\n%q", stdoutLTSAll, wantLTSAll)
+		}
+	})
+
+	t.Run("shows uninstalled active version hint when pinned version is missing", func(t *testing.T) {
 		n1Home := filepath.Join(t.TempDir(), "n1-home")
 		workDir := t.TempDir()
 		isolateToolchainEnv(t, n1Home, unreachableMirrorURL(t))
@@ -1059,24 +1197,33 @@ func TestListCommand(t *testing.T) {
 		if stderr != "" {
 			t.Errorf("expected empty stderr, got %q", stderr)
 		}
-		if !strings.Contains(stdout, "  v20.18.0\n") {
+		if !strings.Contains(stdout, "Installed:\n  v20.18.0\n") {
 			t.Errorf("expected installed version v20.18.0 in output; got:\n%s", stdout)
 		}
 		if !strings.Contains(stdout, "v22.11.0") || !strings.Contains(stdout, ".node-version") || !strings.Contains(stdout, "not installed") {
-			t.Errorf("expected uninstalled active version notice for v22.11.0 (.node-version); got:\n%s", stdout)
+			t.Errorf("expected uninstalled active version hint for v22.11.0 (.node-version); got:\n%s", stdout)
 		}
 		if !strings.Contains(stdout, "n1 use 22.11.0") {
-			t.Errorf("expected notice to suggest `n1 use 22.11.0`; got:\n%s", stdout)
+			t.Errorf("expected hint to suggest `n1 use 22.11.0`; got:\n%s", stdout)
+		}
+		if !strings.Contains(stdout, "n1 node install 22.11.0") {
+			t.Errorf("expected hint to suggest `n1 node install 22.11.0`; got:\n%s", stdout)
+		}
+		if !strings.Contains(stdout, "Available:\n  (offline: unable to fetch remote versions)\n") {
+			t.Errorf("expected offline note in Available section; got:\n%s", stdout)
 		}
 	})
 
-	t.Run("offline resilience: unreachable mirror with no pinned version still lists installed versions cleanly", func(t *testing.T) {
+	t.Run("offline resilience: unreachable mirror still lists installed versions cleanly with offline note", func(t *testing.T) {
 		n1Home := filepath.Join(t.TempDir(), "n1-home")
 		workDir := t.TempDir()
 		isolateToolchainEnv(t, n1Home, unreachableMirrorURL(t))
 
 		seedInstalledNode(t, n1Home, "20.18.0")
 		seedInstalledNode(t, n1Home, "22.11.0")
+		if err := os.WriteFile(filepath.Join(workDir, ".node-version"), []byte("20.18.0\n"), 0o644); err != nil {
+			t.Fatalf("write .node-version: %v", err)
+		}
 
 		stdout, stderr, err := executeCmd(cli.Options{WorkDir: workDir}, "list")
 		if err != nil {
@@ -1085,7 +1232,7 @@ func TestListCommand(t *testing.T) {
 		if stderr != "" {
 			t.Errorf("expected empty stderr, got %q", stderr)
 		}
-		want := "  v22.11.0\n  v20.18.0\n"
+		want := "Installed:\n  v22.11.0\n* v20.18.0   (active: .node-version)\n\nAvailable:\n  (offline: unable to fetch remote versions)\n"
 		if stdout != want {
 			t.Errorf("offline n1 list output =\n%q\nwant:\n%q", stdout, want)
 		}
@@ -1098,6 +1245,100 @@ func TestListCommand(t *testing.T) {
 
 		if _, _, err := executeCmd(cli.Options{WorkDir: workDir}, "list", "unexpected"); err == nil {
 			t.Fatal("expected error for n1 list with positional argument, got nil")
+		}
+	})
+}
+
+func TestNodeInstallCommand(t *testing.T) {
+	cases := []struct {
+		name        string
+		args        []string
+		wantVersion string
+	}{
+		{name: "node install major 22", args: []string{"node", "install", "22"}, wantVersion: "22.11.0"},
+		{name: "node i exact 20.18.0", args: []string{"node", "i", "20.18.0"}, wantVersion: "20.18.0"},
+		{name: "node install lts", args: []string{"node", "install", "lts"}, wantVersion: "22.11.0"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mirror := newCLIMockMirror(t)
+			n1Home := filepath.Join(t.TempDir(), "n1-home")
+			workDir := t.TempDir()
+			isolateToolchainEnv(t, n1Home, mirror.server.URL)
+
+			stdout, stderr, err := executeCmd(cli.Options{WorkDir: workDir}, tc.args...)
+			if err != nil {
+				t.Fatalf("n1 %v failed: %v (stderr: %q)", tc.args, err, stderr)
+			}
+			if stderr != "" {
+				t.Errorf("expected empty stderr, got %q", stderr)
+			}
+
+			nodeBin := expectedInstalledNodeBin(t, n1Home, tc.wantVersion)
+			if _, err := os.Stat(nodeBin); err != nil {
+				t.Fatalf("expected installed node binary %s to exist: %v", nodeBin, err)
+			}
+
+			// Must NOT create .node-version or default-version.
+			if _, statErr := os.Stat(filepath.Join(workDir, ".node-version")); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("expected .node-version not to be created by n1 %v, stat err: %v", tc.args, statErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(n1Home, "default-version")); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("expected default-version not to be created by n1 %v, stat err: %v", tc.args, statErr)
+			}
+
+			if !strings.Contains(stdout, "v"+tc.wantVersion) {
+				t.Errorf("expected stdout to mention v%s; got:\n%s", tc.wantVersion, stdout)
+			}
+			if !strings.Contains(stdout, filepath.Join(n1Home, "toolchains")) {
+				t.Errorf("expected stdout to mention toolchains dir; got:\n%s", stdout)
+			}
+		})
+	}
+
+	t.Run("error cases: missing arg, too many args, blank arg, unknown version", func(t *testing.T) {
+		mirror := newCLIMockMirror(t)
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		workDir := t.TempDir()
+		isolateToolchainEnv(t, n1Home, mirror.server.URL)
+
+		errCases := []struct {
+			name string
+			args []string
+		}{
+			{name: "missing arg", args: []string{"node", "install"}},
+			{name: "missing arg via alias i", args: []string{"node", "i"}},
+			{name: "too many args", args: []string{"node", "install", "20", "22"}},
+			{name: "empty arg", args: []string{"node", "install", ""}},
+			{name: "whitespace arg", args: []string{"node", "install", "   "}},
+			{name: "unknown exact version", args: []string{"node", "install", "99.99.99"}},
+			{name: "unknown major version", args: []string{"node", "install", "99"}},
+		}
+
+		for _, tc := range errCases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, err := executeCmd(cli.Options{WorkDir: workDir}, tc.args...)
+				if err == nil {
+					t.Fatalf("expected error for n1 %v, got nil", tc.args)
+				}
+				if _, statErr := os.Stat(filepath.Join(workDir, ".node-version")); !errors.Is(statErr, os.ErrNotExist) {
+					t.Errorf("expected .node-version not to exist on error for %v, stat err: %v", tc.args, statErr)
+				}
+				if _, statErr := os.Stat(filepath.Join(n1Home, "default-version")); !errors.Is(statErr, os.ErrNotExist) {
+					t.Errorf("expected default-version not to exist on error for %v, stat err: %v", tc.args, statErr)
+				}
+			})
+		}
+	})
+
+	t.Run("n1 node --help lists install subcommand", func(t *testing.T) {
+		stdout, stderr, err := executeCmd(cli.Options{}, "node", "--help")
+		if err != nil {
+			t.Fatalf("n1 node --help failed: %v (stderr: %q)", err, stderr)
+		}
+		if !strings.Contains(stdout, "install") {
+			t.Errorf("expected n1 node --help to list install; got:\n%s", stdout)
 		}
 	})
 }
@@ -1184,7 +1425,7 @@ func TestBinaryE2E(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("exit code = %d, want 0 (stderr: %q)", code, stderr)
 		}
-		for _, sub := range []string{"setup", "use", "list", "init", "add", "install", "remove", "run", "x"} {
+		for _, sub := range []string{"setup", "use", "list", "node", "init", "add", "install", "remove", "run", "x"} {
 			if !strings.Contains(stdout, sub) {
 				t.Errorf("expected --help output to contain %q; got:\n%s", sub, stdout)
 			}
@@ -1385,14 +1626,38 @@ func TestBinaryE2E(t *testing.T) {
 		}
 	})
 
-	t.Run("n1 use, n1 list, and n1 use -g work end-to-end against local mock mirror", func(t *testing.T) {
+	t.Run("n1 node install, n1 use, n1 list flags, and n1 use -g work end-to-end against local mock mirror", func(t *testing.T) {
 		mirror := newCLIMockMirror(t)
 		tcN1Home := filepath.Join(t.TempDir(), "e2e-tc-n1-home")
 		tcHome := t.TempDir()
 		projDir := t.TempDir()
 		otherDir := t.TempDir()
 
-		// 1. n1 use 22 -> installs 22.11.0 and writes .node-version.
+		// 1. n1 node install 20 -> downloads & installs 20.18.0 WITHOUT creating .node-version or default-version.
+		niOut, niErr, niCode := runBinaryWithMirror(t, binPath, projDir, tcN1Home, tcHome, bashShell, mirror.server.URL, "node", "install", "20")
+		if niCode != 0 {
+			t.Fatalf("n1 node install 20 exit code = %d, want 0 (stderr: %q)", niCode, niErr)
+		}
+		if niErr != "" {
+			t.Errorf("expected empty stderr for n1 node install 20, got %q", niErr)
+		}
+		if !strings.Contains(niOut, "v20.18.0") {
+			t.Errorf("expected n1 node install 20 stdout to mention v20.18.0; got:\n%s", niOut)
+		}
+		nodeBin20 := expectedInstalledNodeBin(t, tcN1Home, "20.18.0")
+		if _, err := os.Stat(nodeBin20); err != nil {
+			t.Fatalf("expected installed node binary %s to exist: %v", nodeBin20, err)
+		}
+		nodeVersionPath := filepath.Join(projDir, ".node-version")
+		if _, statErr := os.Stat(nodeVersionPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected n1 node install 20 not to create .node-version, stat err: %v", statErr)
+		}
+		defaultVerPath := filepath.Join(tcN1Home, "default-version")
+		if _, statErr := os.Stat(defaultVerPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected n1 node install 20 not to create default-version, stat err: %v", statErr)
+		}
+
+		// 2. n1 use 22 -> installs 22.11.0 and writes .node-version.
 		stdout, stderr, code := runBinaryWithMirror(t, binPath, projDir, tcN1Home, tcHome, bashShell, mirror.server.URL, "use", "22")
 		if code != 0 {
 			t.Fatalf("n1 use 22 exit code = %d, want 0 (stderr: %q)", code, stderr)
@@ -1404,7 +1669,6 @@ func TestBinaryE2E(t *testing.T) {
 			t.Errorf("expected n1 use 22 stdout to mention v22.11.0; got:\n%s", stdout)
 		}
 
-		nodeVersionPath := filepath.Join(projDir, ".node-version")
 		rawNV, err := os.ReadFile(nodeVersionPath)
 		if err != nil {
 			t.Fatalf("read %s: %v", nodeVersionPath, err)
@@ -1418,7 +1682,7 @@ func TestBinaryE2E(t *testing.T) {
 			t.Fatalf("expected installed node binary %s to exist: %v", nodeBin22, err)
 		}
 
-		// 2. n1 list -> highlights * v22.11.0 (active: .node-version).
+		// 3. n1 list -> Plan B Installed: + Available (latest per major):
 		listOut, listErr, listCode := runBinaryWithMirror(t, binPath, projDir, tcN1Home, tcHome, bashShell, mirror.server.URL, "list")
 		if listCode != 0 {
 			t.Fatalf("n1 list exit code = %d, want 0 (stderr: %q)", listCode, listErr)
@@ -1426,11 +1690,51 @@ func TestBinaryE2E(t *testing.T) {
 		if listErr != "" {
 			t.Errorf("expected empty stderr for n1 list, got %q", listErr)
 		}
-		if !strings.Contains(listOut, "* v22.11.0 (active: .node-version)") {
-			t.Errorf("expected n1 list output to contain '* v22.11.0 (active: .node-version)'; got:\n%s", listOut)
+		wantProjList := "Installed:\n* v22.11.0   (active: .node-version, LTS: Jod)\n  v20.18.0   (LTS: Iron)\n\nAvailable (latest per major):\n  v23.1.0\n  v18.20.4   (LTS: Hydrogen)\n"
+		if listOut != wantProjList {
+			t.Errorf("n1 list in projDir =\n%q\nwant:\n%q", listOut, wantProjList)
 		}
 
-		// 3. n1 use -g 20 -> installs 20.18.0 and writes default-version.
+		// 4. n1 list --installed -> Installed section only (even with unreachable mirror).
+		instOut, instErr, instCode := runBinaryWithMirror(t, binPath, projDir, tcN1Home, tcHome, bashShell, "http://127.0.0.1:1", "list", "--installed")
+		if instCode != 0 {
+			t.Fatalf("n1 list --installed exit code = %d, want 0 (stderr: %q)", instCode, instErr)
+		}
+		if instErr != "" {
+			t.Errorf("expected empty stderr for n1 list --installed, got %q", instErr)
+		}
+		wantInstList := "Installed:\n* v22.11.0   (active: .node-version, LTS: Jod)\n  v20.18.0   (LTS: Iron)\n"
+		if instOut != wantInstList {
+			t.Errorf("n1 list --installed =\n%q\nwant:\n%q", instOut, wantInstList)
+		}
+
+		// 5. n1 list --lts -> filters out non-LTS v23.1.0.
+		ltsOut, ltsErr, ltsCode := runBinaryWithMirror(t, binPath, projDir, tcN1Home, tcHome, bashShell, mirror.server.URL, "list", "--lts")
+		if ltsCode != 0 {
+			t.Fatalf("n1 list --lts exit code = %d, want 0 (stderr: %q)", ltsCode, ltsErr)
+		}
+		if ltsErr != "" {
+			t.Errorf("expected empty stderr for n1 list --lts, got %q", ltsErr)
+		}
+		wantLTSList := "Installed:\n* v22.11.0   (active: .node-version, LTS: Jod)\n  v20.18.0   (LTS: Iron)\n\nAvailable (latest per major):\n  v18.20.4   (LTS: Hydrogen)\n"
+		if ltsOut != wantLTSList {
+			t.Errorf("n1 list --lts =\n%q\nwant:\n%q", ltsOut, wantLTSList)
+		}
+
+		// 6. n1 list --all -> includes historical v22.10.0 and v16.20.2 without duplicating installed.
+		allOut, allErr, allCode := runBinaryWithMirror(t, binPath, projDir, tcN1Home, tcHome, bashShell, mirror.server.URL, "list", "--all")
+		if allCode != 0 {
+			t.Fatalf("n1 list --all exit code = %d, want 0 (stderr: %q)", allCode, allErr)
+		}
+		if allErr != "" {
+			t.Errorf("expected empty stderr for n1 list --all, got %q", allErr)
+		}
+		wantAllList := "Installed:\n* v22.11.0   (active: .node-version, LTS: Jod)\n  v20.18.0   (LTS: Iron)\n\nAvailable (all):\n  v23.1.0\n  v22.10.0\n  v18.20.4   (LTS: Hydrogen)\n  v16.20.2   (LTS: Gallium)\n"
+		if allOut != wantAllList {
+			t.Errorf("n1 list --all =\n%q\nwant:\n%q", allOut, wantAllList)
+		}
+
+		// 7. n1 use -g 20 -> writes default-version using already installed 20.18.0.
 		gOut, gErr, gCode := runBinaryWithMirror(t, binPath, projDir, tcN1Home, tcHome, bashShell, mirror.server.URL, "use", "-g", "20")
 		if gCode != 0 {
 			t.Fatalf("n1 use -g 20 exit code = %d, want 0 (stderr: %q)", gCode, gErr)
@@ -1442,7 +1746,6 @@ func TestBinaryE2E(t *testing.T) {
 			t.Errorf("expected n1 use -g 20 stdout to mention v20.18.0; got:\n%s", gOut)
 		}
 
-		defaultVerPath := filepath.Join(tcN1Home, "default-version")
 		rawDef, err := os.ReadFile(defaultVerPath)
 		if err != nil {
 			t.Fatalf("read %s: %v", defaultVerPath, err)
@@ -1450,44 +1753,42 @@ func TestBinaryE2E(t *testing.T) {
 		if string(rawDef) != "20.18.0\n" {
 			t.Errorf("default-version = %q, want %q", string(rawDef), "20.18.0\n")
 		}
-		nodeBin20 := expectedInstalledNodeBin(t, tcN1Home, "20.18.0")
-		if _, err := os.Stat(nodeBin20); err != nil {
-			t.Fatalf("expected installed node binary %s to exist: %v", nodeBin20, err)
-		}
 
-		// 4. n1 ls in project dir lists newest-first with v22.11.0 active from .node-version.
+		// 8. n1 ls in projDir matches n1 list.
 		lsOut, lsErr, lsCode := runBinaryWithMirror(t, binPath, projDir, tcN1Home, tcHome, bashShell, mirror.server.URL, "ls")
 		if lsCode != 0 {
 			t.Fatalf("n1 ls exit code = %d, want 0 (stderr: %q)", lsCode, lsErr)
 		}
-		wantProjList := "* v22.11.0 (active: .node-version)\n  v20.18.0\n"
 		if lsOut != wantProjList {
 			t.Errorf("n1 ls in projDir =\n%q\nwant:\n%q", lsOut, wantProjList)
 		}
 
-		// 5. n1 list in directory without .node-version highlights global default v20.18.0.
+		// 9. n1 list in directory without .node-version highlights global default v20.18.0.
 		otherOut, otherErr, otherCode := runBinaryWithMirror(t, binPath, otherDir, tcN1Home, tcHome, bashShell, mirror.server.URL, "list")
 		if otherCode != 0 {
 			t.Fatalf("n1 list in otherDir exit code = %d, want 0 (stderr: %q)", otherCode, otherErr)
 		}
-		wantOtherList := "  v22.11.0\n* v20.18.0 (active: default)\n"
+		wantOtherList := "Installed:\n  v22.11.0   (LTS: Jod)\n* v20.18.0   (active: default, LTS: Iron)\n\nAvailable (latest per major):\n  v23.1.0\n  v18.20.4   (LTS: Hydrogen)\n"
 		if otherOut != wantOtherList {
 			t.Errorf("n1 list in otherDir =\n%q\nwant:\n%q", otherOut, wantOtherList)
 		}
 
-		// 6. Unknown version exits non-zero with error message on stderr.
-		_, badErr, badCode := runBinaryWithMirror(t, binPath, projDir, tcN1Home, tcHome, bashShell, mirror.server.URL, "use", "99.99.99")
-		if badCode == 0 {
-			t.Fatal("expected n1 use 99.99.99 to exit non-zero, got 0")
-		}
-		if strings.TrimSpace(badErr) == "" {
-			t.Error("expected non-empty stderr for unknown version")
+		// 10. Unknown version exits non-zero with error message on stderr for both use and node install.
+		for _, args := range [][]string{{"use", "99.99.99"}, {"node", "install", "99.99.99"}} {
+			_, badErr, badCode := runBinaryWithMirror(t, binPath, projDir, tcN1Home, tcHome, bashShell, mirror.server.URL, args...)
+			if badCode == 0 {
+				t.Fatalf("expected n1 %v to exit non-zero, got 0", args)
+			}
+			if strings.TrimSpace(badErr) == "" {
+				t.Errorf("expected non-empty stderr for n1 %v", args)
+			}
 		}
 	})
 
 	t.Run("stub command exits non-zero with error message on stderr", func(t *testing.T) {
 		stubCases := [][]string{
 			{"add", "-D", "typescript"},
+			{"install"},
 			{"i", "--frozen-lockfile"},
 			{"rm", "lodash"},
 			{"run", "build", "--watch"},
