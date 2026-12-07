@@ -2,17 +2,20 @@ package cli
 
 import (
 	"fmt"
+	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/tako-dayo8/n1/internal/config"
+	"github.com/tako-dayo8/n1/internal/shim"
 )
 
-func newSetupCmd() *cobra.Command {
+func newSetupCmd(opts Options) *cobra.Command {
 	var noModifyPath bool
 
 	cmd := &cobra.Command{
 		Use:   "setup",
-		Short: "Initialize n1 directories and configure PATH",
+		Short: "Initialize n1 directories, install shims, and configure PATH",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, err := config.Load()
@@ -23,9 +26,30 @@ func newSetupCmd() *cobra.Command {
 				return fmt.Errorf("initialize n1 directories: %w", err)
 			}
 
-			out := cmd.OutOrStdout()
+			exePath := strings.TrimSpace(opts.ExecutablePath)
+			if exePath == "" {
+				exePath, err = os.Executable()
+				if err != nil {
+					return fmt.Errorf("resolve executable path: %w", err)
+				}
+			}
+
 			binDir := cfg.BinDir()
+			shims, err := shim.InstallShims(binDir, exePath)
+			if err != nil {
+				return fmt.Errorf("install shims: %w", err)
+			}
+
+			shimNames := make([]string, 0, len(shims))
+			for _, s := range shims {
+				shimNames = append(shimNames, s.Name)
+			}
+
+			out := cmd.OutOrStdout()
 			if _, err := fmt.Fprintf(out, "Initialized n1 home at %s\n", cfg.Home); err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintf(out, "Installed shims in %s: %s\n", binDir, strings.Join(shimNames, ", ")); err != nil {
 				return err
 			}
 

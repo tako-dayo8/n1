@@ -65,6 +65,64 @@ func assertN1HomeDirs(t *testing.T, n1Home string) {
 	}
 }
 
+func shimBinaryName(name string) string {
+	if runtime.GOOS == "windows" {
+		return name + ".exe"
+	}
+	return name
+}
+
+func assertShimsInstalled(t *testing.T, binDir, expectedTarget string) {
+	t.Helper()
+
+	for _, name := range []string{"node", "n1x"} {
+		shimPath := filepath.Join(binDir, shimBinaryName(name))
+		info, err := os.Lstat(shimPath)
+		if err != nil {
+			t.Fatalf("expected shim %q to exist, got error: %v", shimPath, err)
+		}
+		if runtime.GOOS != "windows" {
+			if info.Mode()&os.ModeSymlink == 0 {
+				t.Errorf("expected shim %q to be a symlink, got mode %v", shimPath, info.Mode())
+			}
+			if expectedTarget != "" {
+				resolvedShim, err := filepath.EvalSymlinks(shimPath)
+				if err != nil {
+					t.Fatalf("EvalSymlinks(%q): %v", shimPath, err)
+				}
+				resolvedTarget, err := filepath.EvalSymlinks(expectedTarget)
+				if err != nil {
+					t.Fatalf("EvalSymlinks(%q): %v", expectedTarget, err)
+				}
+				shimStat, err := os.Stat(resolvedShim)
+				if err != nil {
+					t.Fatalf("stat resolved shim %q: %v", resolvedShim, err)
+				}
+				targetStat, err := os.Stat(resolvedTarget)
+				if err != nil {
+					t.Fatalf("stat resolved target %q: %v", resolvedTarget, err)
+				}
+				if !os.SameFile(shimStat, targetStat) {
+					t.Errorf("shim %q resolves to %q, want %q", shimPath, resolvedShim, resolvedTarget)
+				}
+			}
+		} else if !info.Mode().IsRegular() {
+			t.Errorf("expected shim %q to be a regular file on Windows, got mode %v", shimPath, info.Mode())
+		}
+	}
+
+	for _, forbidden := range []string{"npx", "npm"} {
+		for _, candidate := range []string{
+			filepath.Join(binDir, forbidden),
+			filepath.Join(binDir, forbidden+".exe"),
+		} {
+			if _, err := os.Lstat(candidate); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("expected forbidden shim %q NOT to exist, lstat err: %v", candidate, err)
+			}
+		}
+	}
+}
+
 func TestRootHelp(t *testing.T) {
 	expectedSubcommands := []string{
 		"setup",
@@ -135,12 +193,18 @@ func TestRootVersion(t *testing.T) {
 }
 
 func TestSetupCommand(t *testing.T) {
-	t.Run("creates N1_HOME layout and appends PATH to isolated bashrc", func(t *testing.T) {
+	currentExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable(): %v", err)
+	}
+
+	t.Run("creates N1_HOME layout, installs node/n1x shims, and appends PATH to isolated bashrc", func(t *testing.T) {
 		home := t.TempDir()
 		n1Home := filepath.Join(t.TempDir(), "n1-home")
 		t.Setenv("HOME", home)
 		t.Setenv("SHELL", "/bin/bash")
 		t.Setenv(config.EnvHome, n1Home)
+		t.Setenv(config.EnvNodeMirror, "http://127.0.0.1:1")
 
 		stdout, stderr, err := executeCmd(cli.Options{}, "setup")
 		if err != nil {
@@ -153,6 +217,13 @@ func TestSetupCommand(t *testing.T) {
 		assertN1HomeDirs(t, n1Home)
 
 		binDir := filepath.Join(n1Home, "bin")
+		assertShimsInstalled(t, binDir, currentExe)
+
+		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x", binDir)
+		if !strings.Contains(stdout, wantShimLine) {
+			t.Errorf("expected setup output to contain %q; got:\n%s", wantShimLine, stdout)
+		}
+
 		bashrcPath := filepath.Join(home, ".bashrc")
 		expectedExport := fmt.Sprintf(`export PATH="%s:$PATH"`, binDir)
 
@@ -185,6 +256,7 @@ func TestSetupCommand(t *testing.T) {
 		t.Setenv("HOME", home)
 		t.Setenv("SHELL", "/bin/bash")
 		t.Setenv(config.EnvHome, n1Home)
+		t.Setenv(config.EnvNodeMirror, "http://127.0.0.1:1")
 
 		if _, stderr, err := executeCmd(cli.Options{}, "setup"); err != nil {
 			t.Fatalf("first n1 setup failed: %v (stderr: %q)", err, stderr)
@@ -205,6 +277,13 @@ func TestSetupCommand(t *testing.T) {
 		}
 
 		assertN1HomeDirs(t, n1Home)
+		binDir := filepath.Join(n1Home, "bin")
+		assertShimsInstalled(t, binDir, currentExe)
+
+		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x", binDir)
+		if !strings.Contains(stdout2, wantShimLine) {
+			t.Errorf("expected second setup output to contain %q; got:\n%s", wantShimLine, stdout2)
+		}
 
 		secondContent, err := os.ReadFile(bashrcPath)
 		if err != nil {
@@ -214,7 +293,6 @@ func TestSetupCommand(t *testing.T) {
 			t.Errorf("second n1 setup modified %s!\ngot:\n%s\nwant:\n%s", bashrcPath, string(secondContent), string(firstContent))
 		}
 
-		binDir := filepath.Join(n1Home, "bin")
 		expectedExport := fmt.Sprintf(`export PATH="%s:$PATH"`, binDir)
 		if count := strings.Count(string(secondContent), expectedExport); count != 1 {
 			t.Errorf("expected %q to appear exactly once in %s, got %d:\n%s", expectedExport, bashrcPath, count, string(secondContent))
@@ -231,12 +309,13 @@ func TestSetupCommand(t *testing.T) {
 		}
 	})
 
-	t.Run("--no-modify-path creates dirs and prints manual instructions without creating bashrc", func(t *testing.T) {
+	t.Run("--no-modify-path creates dirs, installs shims, and prints manual instructions without creating bashrc", func(t *testing.T) {
 		home := t.TempDir()
 		n1Home := filepath.Join(t.TempDir(), "n1-home-no-modify")
 		t.Setenv("HOME", home)
 		t.Setenv("SHELL", "/bin/bash")
 		t.Setenv(config.EnvHome, n1Home)
+		t.Setenv(config.EnvNodeMirror, "http://127.0.0.1:1")
 
 		stdout, stderr, err := executeCmd(cli.Options{}, "setup", "--no-modify-path")
 		if err != nil {
@@ -249,6 +328,13 @@ func TestSetupCommand(t *testing.T) {
 		assertN1HomeDirs(t, n1Home)
 
 		binDir := filepath.Join(n1Home, "bin")
+		assertShimsInstalled(t, binDir, currentExe)
+
+		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x", binDir)
+		if !strings.Contains(stdout, wantShimLine) {
+			t.Errorf("expected stdout to contain %q; got:\n%s", wantShimLine, stdout)
+		}
+
 		expectedExport := fmt.Sprintf(`export PATH="%s:$PATH"`, binDir)
 		if !strings.Contains(stdout, n1Home) {
 			t.Errorf("expected stdout to contain N1_HOME %q; got:\n%s", n1Home, stdout)
@@ -275,6 +361,7 @@ func TestSetupCommand(t *testing.T) {
 		t.Setenv("HOME", home)
 		t.Setenv("SHELL", "/bin/bash")
 		t.Setenv(config.EnvHome, n1Home)
+		t.Setenv(config.EnvNodeMirror, "http://127.0.0.1:1")
 
 		bashrcPath := filepath.Join(home, ".bashrc")
 		sentinel := []byte("# existing user bashrc\nexport FOO=bar\n")
@@ -290,6 +377,8 @@ func TestSetupCommand(t *testing.T) {
 			t.Errorf("expected empty stderr, got %q", stderr)
 		}
 
+		assertShimsInstalled(t, filepath.Join(n1Home, "bin"), currentExe)
+
 		after, err := os.ReadFile(bashrcPath)
 		if err != nil {
 			t.Fatalf("read bashrc after --no-modify-path: %v", err)
@@ -299,12 +388,71 @@ func TestSetupCommand(t *testing.T) {
 		}
 	})
 
+	t.Run("respects Options.ExecutablePath pointing to a dummy regular executable file", func(t *testing.T) {
+		home := t.TempDir()
+		n1Home := filepath.Join(t.TempDir(), "n1-home-custom-exe")
+		t.Setenv("HOME", home)
+		t.Setenv("SHELL", "/bin/bash")
+		t.Setenv(config.EnvHome, n1Home)
+		t.Setenv(config.EnvNodeMirror, "http://127.0.0.1:1")
+
+		dummyExe := filepath.Join(t.TempDir(), shimBinaryName("dummy-n1"))
+		if err := os.WriteFile(dummyExe, []byte("#!/bin/sh\necho dummy\n"), 0o755); err != nil {
+			t.Fatalf("write dummy executable: %v", err)
+		}
+
+		stdout, stderr, err := executeCmd(cli.Options{ExecutablePath: dummyExe}, "setup", "--no-modify-path")
+		if err != nil {
+			t.Fatalf("n1 setup with ExecutablePath failed: %v (stderr: %q)", err, stderr)
+		}
+		if stderr != "" {
+			t.Errorf("expected empty stderr, got %q", stderr)
+		}
+
+		assertN1HomeDirs(t, n1Home)
+		binDir := filepath.Join(n1Home, "bin")
+		assertShimsInstalled(t, binDir, dummyExe)
+
+		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x", binDir)
+		if !strings.Contains(stdout, wantShimLine) {
+			t.Errorf("expected setup output to contain %q; got:\n%s", wantShimLine, stdout)
+		}
+	})
+
+	t.Run("returns error when Options.ExecutablePath does not exist", func(t *testing.T) {
+		home := t.TempDir()
+		n1Home := filepath.Join(t.TempDir(), "n1-home-missing-exe")
+		t.Setenv("HOME", home)
+		t.Setenv("SHELL", "/bin/bash")
+		t.Setenv(config.EnvHome, n1Home)
+		t.Setenv(config.EnvNodeMirror, "http://127.0.0.1:1")
+
+		missingExe := filepath.Join(t.TempDir(), "does-not-exist-n1")
+		_, _, err := executeCmd(cli.Options{ExecutablePath: missingExe}, "setup")
+		if err == nil {
+			t.Fatal("expected n1 setup to fail when Options.ExecutablePath does not exist, got nil")
+		}
+
+		binDir := filepath.Join(n1Home, "bin")
+		for _, name := range []string{"node", "n1x"} {
+			shimPath := filepath.Join(binDir, shimBinaryName(name))
+			if _, statErr := os.Lstat(shimPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("expected shim %q not to be created on missing ExecutablePath, lstat err: %v", shimPath, statErr)
+			}
+		}
+		bashrcPath := filepath.Join(home, ".bashrc")
+		if _, statErr := os.Stat(bashrcPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected %s not to be created when shim installation fails, stat err: %v", bashrcPath, statErr)
+		}
+	})
+
 	t.Run("rejects unexpected positional args", func(t *testing.T) {
 		home := t.TempDir()
 		n1Home := filepath.Join(t.TempDir(), "n1-home-args")
 		t.Setenv("HOME", home)
 		t.Setenv("SHELL", "/bin/bash")
 		t.Setenv(config.EnvHome, n1Home)
+		t.Setenv(config.EnvNodeMirror, "http://127.0.0.1:1")
 
 		_, _, err := executeCmd(cli.Options{}, "setup", "unexpected")
 		if err == nil {
@@ -328,6 +476,7 @@ func TestSetupCommand(t *testing.T) {
 		t.Setenv("HOME", home)
 		t.Setenv("SHELL", "/bin/bash")
 		t.Setenv(config.EnvHome, blocker)
+		t.Setenv(config.EnvNodeMirror, "http://127.0.0.1:1")
 
 		_, _, err := executeCmd(cli.Options{}, "setup")
 		if err == nil {
@@ -750,6 +899,16 @@ func newCLIMockMirror(t *testing.T) *cliMockMirror {
 func buildCLIArchive(t *testing.T, platform toolchain.Platform, version string) []byte {
 	t.Helper()
 
+	fakeNodeBody := []byte(fmt.Sprintf("#!/bin/sh\necho v%s\n", version))
+	if platform.GOOS == "windows" {
+		fakeNodeBody = []byte(fmt.Sprintf("@echo v%s\r\n", version))
+	}
+	return buildCLIArchiveWithNodeBody(t, platform, version, fakeNodeBody)
+}
+
+func buildCLIArchiveWithNodeBody(t *testing.T, platform toolchain.Platform, version string, fakeNodeBody []byte) []byte {
+	t.Helper()
+
 	distDir, err := platform.DistDirName(version)
 	if err != nil {
 		t.Fatalf("DistDirName(%q): %v", version, err)
@@ -760,10 +919,6 @@ func buildCLIArchive(t *testing.T, platform toolchain.Platform, version string) 
 	}
 
 	nodeEntry := filepath.ToSlash(filepath.Join(distDir, platform.NodeBinaryRelPath()))
-	fakeNodeBody := []byte(fmt.Sprintf("#!/bin/sh\necho v%s\n", version))
-	if platform.GOOS == "windows" {
-		fakeNodeBody = []byte(fmt.Sprintf("@echo v%s\r\n", version))
-	}
 
 	var buf bytes.Buffer
 	switch ext {
@@ -1457,6 +1612,13 @@ func TestBinaryE2E(t *testing.T) {
 		assertN1HomeDirs(t, setupN1Home)
 
 		binDir := filepath.Join(setupN1Home, "bin")
+		assertShimsInstalled(t, binDir, binPath)
+
+		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x", binDir)
+		if !strings.Contains(stdout, wantShimLine) {
+			t.Errorf("expected setup stdout to contain %q; got:\n%s", wantShimLine, stdout)
+		}
+
 		bashrcPath := filepath.Join(setupHome, ".bashrc")
 		expectedExport := fmt.Sprintf(`export PATH="%s:$PATH"`, binDir)
 
@@ -1491,6 +1653,10 @@ func TestBinaryE2E(t *testing.T) {
 		if !strings.Contains(strings.ToLower(stdout2), "already configured") {
 			t.Errorf("expected second setup stdout to report already configured; got:\n%s", stdout2)
 		}
+		if !strings.Contains(stdout2, wantShimLine) {
+			t.Errorf("expected second setup stdout to contain %q; got:\n%s", wantShimLine, stdout2)
+		}
+		assertShimsInstalled(t, binDir, binPath)
 
 		secondBashrc, err := os.ReadFile(bashrcPath)
 		if err != nil {
@@ -1519,6 +1685,13 @@ func TestBinaryE2E(t *testing.T) {
 		assertN1HomeDirs(t, freshN1Home)
 
 		binDir := filepath.Join(freshN1Home, "bin")
+		assertShimsInstalled(t, binDir, binPath)
+
+		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x", binDir)
+		if !strings.Contains(stdout, wantShimLine) {
+			t.Errorf("expected stdout to contain %q; got:\n%s", wantShimLine, stdout)
+		}
+
 		expectedExport := fmt.Sprintf(`export PATH="%s:$PATH"`, binDir)
 		if !strings.Contains(stdout, expectedExport) {
 			t.Errorf("expected stdout to contain manual export instruction %q; got:\n%s", expectedExport, stdout)
@@ -1807,4 +1980,282 @@ func TestBinaryE2E(t *testing.T) {
 			}
 		}
 	})
+}
+
+func newShimMockMirror(t *testing.T) *cliMockMirror {
+	t.Helper()
+
+	platform := toolchain.CurrentPlatform()
+	releases := []cliMockRelease{
+		{Version: "v22.11.0", Date: "2024-10-29", LTS: "Jod"},
+		{Version: "v20.18.0", Date: "2024-10-03", LTS: "Iron"},
+	}
+
+	archives := make(map[string][]byte, len(releases))
+	shasums := make(map[string]string, len(releases))
+	for _, rel := range releases {
+		ver := strings.TrimPrefix(rel.Version, "v")
+		script := fmt.Sprintf(`#!/bin/sh
+code=0
+for arg in "$@"; do
+  case "$arg" in
+    -v|--version)
+      printf 'v%s\n'
+      ;;
+    --stdout=*)
+      printf '%%s\n' "${arg#--stdout=}"
+      ;;
+    --stderr=*)
+      printf '%%s\n' "${arg#--stderr=}" >&2
+      ;;
+    --exit=*)
+      code="${arg#--exit=}"
+      ;;
+    --echo-args)
+      for a in "$@"; do
+        printf 'ARG:%%s\n' "$a"
+      done
+      ;;
+    --print-path)
+      printf 'PATH:%%s\n' "$PATH"
+      ;;
+  esac
+done
+exit "$code"
+`, ver)
+		archiveBytes := buildCLIArchiveWithNodeBody(t, platform, ver, []byte(script))
+		archiveName, err := platform.ArchiveFilename(ver)
+		if err != nil {
+			t.Fatalf("ArchiveFilename(%q): %v", ver, err)
+		}
+		sum := sha256.Sum256(archiveBytes)
+		archives[ver] = archiveBytes
+		shasums[ver] = fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), archiveName)
+	}
+
+	indexJSON, err := json.Marshal(releases)
+	if err != nil {
+		t.Fatalf("marshal shim mock index.json: %v", err)
+	}
+
+	mirror := &cliMockMirror{}
+	mirror.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mirror.totalHits.Add(1)
+
+		if r.URL.Path == "/index.json" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"shim-v1"`)
+			_, _ = w.Write(indexJSON)
+			return
+		}
+
+		trimmed := strings.TrimPrefix(r.URL.Path, "/")
+		parts := strings.SplitN(trimmed, "/", 2)
+		if len(parts) != 2 || !strings.HasPrefix(parts[0], "v") {
+			http.NotFound(w, r)
+			return
+		}
+		ver := strings.TrimPrefix(parts[0], "v")
+		file := parts[1]
+
+		if file == "SHASUMS256.txt" {
+			text, ok := shasums[ver]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte(text))
+			return
+		}
+
+		archiveName, err := platform.ArchiveFilename(ver)
+		if err != nil || file != archiveName {
+			http.NotFound(w, r)
+			return
+		}
+		data, ok := archives[ver]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(data)
+	}))
+	t.Cleanup(mirror.server.Close)
+	return mirror
+}
+
+func extractPrintedPathFirstEntry(t *testing.T, stdout string) string {
+	t.Helper()
+	for _, line := range strings.Split(stdout, "\n") {
+		if pathVal, ok := strings.CutPrefix(line, "PATH:"); ok {
+			first, _, _ := strings.Cut(pathVal, string(os.PathListSeparator))
+			return first
+		}
+	}
+	t.Fatalf("expected PATH: line in stdout; got:\n%s", stdout)
+	return ""
+}
+
+func TestShimBinaryE2E(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fake node scripts require Unix")
+	}
+
+	binPath := buildN1Binary(t)
+	mirror := newShimMockMirror(t)
+
+	n1Home := filepath.Join(t.TempDir(), "shim-e2e-n1-home")
+	isoHome := t.TempDir()
+	const bashShell = "/bin/bash"
+
+	// 1. Run `n1 setup --no-modify-path` -> verify node and n1x symlinks exist and point to compiled n1 binary.
+	setupOut, setupErr, setupCode := runBinaryWithMirror(
+		t, binPath, "", n1Home, isoHome, bashShell, mirror.server.URL,
+		"setup", "--no-modify-path",
+	)
+	if setupCode != 0 {
+		t.Fatalf("n1 setup --no-modify-path exit code = %d, want 0 (stderr: %q)", setupCode, setupErr)
+	}
+	if setupErr != "" {
+		t.Errorf("expected empty stderr from n1 setup, got %q", setupErr)
+	}
+
+	binDir := filepath.Join(n1Home, "bin")
+	wantShimMsg := fmt.Sprintf("Installed shims in %s: node, n1x", binDir)
+	if !strings.Contains(setupOut, wantShimMsg) {
+		t.Errorf("expected setup stdout to contain %q; got:\n%s", wantShimMsg, setupOut)
+	}
+	assertShimsInstalled(t, binDir, binPath)
+
+	nodeShim := filepath.Join(binDir, shimBinaryName("node"))
+	n1xShim := filepath.Join(binDir, shimBinaryName("n1x"))
+
+	// 2. Temp project dir with .node-version = 22.11.0 (WITHOUT running `n1 use` beforehand).
+	projDir := t.TempDir()
+	nodeVersionPath := filepath.Join(projDir, ".node-version")
+	if err := os.WriteFile(nodeVersionPath, []byte("22.11.0\n"), 0o644); err != nil {
+		t.Fatalf("write .node-version: %v", err)
+	}
+
+	nodeBin22 := expectedInstalledNodeBin(t, n1Home, "22.11.0")
+	if _, err := os.Stat(nodeBin22); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %s not to exist before first node shim invocation, stat err: %v", nodeBin22, err)
+	}
+
+	stdout, stderr, code := runBinaryWithMirror(t, nodeShim, projDir, n1Home, isoHome, bashShell, mirror.server.URL, "-v")
+	if code != 0 {
+		t.Fatalf("node shim -v (22.11.0) exit code = %d, want 0 (stderr: %q)", code, stderr)
+	}
+	if stderr != "" {
+		t.Errorf("expected empty stderr for node shim -v with .node-version, got %q", stderr)
+	}
+	if stdout != "v22.11.0\n" {
+		t.Errorf("node shim -v stdout = %q, want %q", stdout, "v22.11.0\n")
+	}
+	if _, err := os.Stat(nodeBin22); err != nil {
+		t.Fatalf("expected auto-downloaded node binary %s to exist: %v", nodeBin22, err)
+	}
+
+	// Second execution uses already-installed 22.11.0 without hitting the mirror.
+	hitsAfterFirst := mirror.totalHits.Load()
+	stdout2, stderr2, code2 := runBinaryWithMirror(t, nodeShim, projDir, n1Home, isoHome, bashShell, mirror.server.URL, "-v")
+	if code2 != 0 || stderr2 != "" || stdout2 != "v22.11.0\n" {
+		t.Fatalf("cached node shim -v = (stdout=%q, stderr=%q, code=%d), want (stdout=%q, stderr=%q, code=0)", stdout2, stderr2, code2, "v22.11.0\n", "")
+	}
+	if mirror.totalHits.Load() != hitsAfterFirst {
+		t.Errorf("expected cached node shim invocation to make 0 HTTP hits, got %d new hits", mirror.totalHits.Load()-hitsAfterFirst)
+	}
+
+	// 3. Transparent argument passing, stdout/stderr propagation, PATH prepending, and non-zero exit code (7).
+	argOut, argErr, argCode := runBinaryWithMirror(
+		t, nodeShim, projDir, n1Home, isoHome, bashShell, mirror.server.URL,
+		"--stdout=hello from node",
+		"--stderr=warning from node",
+		"--echo-args",
+		"--print-path",
+		"arg with spaces",
+		"--flag=value",
+		"--exit=7",
+	)
+	if argCode != 7 {
+		t.Fatalf("node shim --exit=7 exit code = %d, want 7 (stdout: %q, stderr: %q)", argCode, argOut, argErr)
+	}
+	if argErr != "warning from node\n" {
+		t.Errorf("node shim stderr = %q, want %q", argErr, "warning from node\n")
+	}
+	for _, wantLine := range []string{
+		"hello from node\n",
+		"ARG:--stdout=hello from node\n",
+		"ARG:--stderr=warning from node\n",
+		"ARG:--echo-args\n",
+		"ARG:--print-path\n",
+		"ARG:arg with spaces\n",
+		"ARG:--flag=value\n",
+		"ARG:--exit=7\n",
+	} {
+		if !strings.Contains(argOut, wantLine) {
+			t.Errorf("expected node shim stdout to contain %q; got:\n%s", wantLine, argOut)
+		}
+	}
+	if gotFirstPath := extractPrintedPathFirstEntry(t, argOut); gotFirstPath != filepath.Dir(nodeBin22) {
+		t.Errorf("first PATH entry = %q, want %q", gotFirstPath, filepath.Dir(nodeBin22))
+	}
+
+	// 4. Switch .node-version to 20.18.0 -> transparently downloads and switches to v20.18.0.
+	if err := os.WriteFile(nodeVersionPath, []byte("20.18.0\n"), 0o644); err != nil {
+		t.Fatalf("update .node-version to 20.18.0: %v", err)
+	}
+	nodeBin20 := expectedInstalledNodeBin(t, n1Home, "20.18.0")
+	if _, err := os.Stat(nodeBin20); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %s not to exist before switching .node-version, stat err: %v", nodeBin20, err)
+	}
+
+	swOut, swErr, swCode := runBinaryWithMirror(t, nodeShim, projDir, n1Home, isoHome, bashShell, mirror.server.URL, "-v", "--print-path")
+	if swCode != 0 {
+		t.Fatalf("node shim -v (20.18.0) exit code = %d, want 0 (stderr: %q)", swCode, swErr)
+	}
+	if swErr != "" {
+		t.Errorf("expected empty stderr after switching to 20.18.0, got %q", swErr)
+	}
+	if !strings.HasPrefix(swOut, "v20.18.0\n") {
+		t.Errorf("expected stdout to start with %q; got:\n%s", "v20.18.0\n", swOut)
+	}
+	if gotFirstPath := extractPrintedPathFirstEntry(t, swOut); gotFirstPath != filepath.Dir(nodeBin20) {
+		t.Errorf("first PATH entry after switch = %q, want %q", gotFirstPath, filepath.Dir(nodeBin20))
+	}
+	if _, err := os.Stat(nodeBin20); err != nil {
+		t.Fatalf("expected auto-downloaded node binary %s to exist: %v", nodeBin20, err)
+	}
+
+	// 5. Fallback to latest LTS when no version file or global default exists.
+	unconfiguredDir := t.TempDir()
+	fbOut, fbErr, fbCode := runBinaryWithMirror(t, nodeShim, unconfiguredDir, n1Home, isoHome, bashShell, mirror.server.URL, "-v")
+	if fbCode != 0 {
+		t.Fatalf("node shim fallback -v exit code = %d, want 0 (stderr: %q)", fbCode, fbErr)
+	}
+	if fbOut != "v22.11.0\n" {
+		t.Errorf("node shim fallback stdout = %q, want %q", fbOut, "v22.11.0\n")
+	}
+	if !strings.Contains(fbErr, "latest LTS") || !strings.Contains(fbErr, "v22.11.0") {
+		t.Errorf("expected stderr notice about latest LTS v22.11.0, got %q", fbErr)
+	}
+
+	// 6. Execute `<N1_HOME>/bin/n1x cowsay hello` -> transparent argv[0] == "n1x" dispatch into `n1 x`.
+	for _, args := range [][]string{
+		{"cowsay", "hello"},
+		{"cowsay", "--help"},
+	} {
+		xOut, xErr, xCode := runBinaryWithMirror(t, n1xShim, projDir, n1Home, isoHome, bashShell, mirror.server.URL, args...)
+		if xCode == 0 {
+			t.Fatalf("n1x %v: expected non-zero exit code, got 0 (stdout: %q)", args, xOut)
+		}
+		if !strings.Contains(strings.ToLower(xErr), "not implemented") {
+			t.Errorf("n1x %v: expected stderr to mention 'not implemented', got %q", args, xErr)
+		}
+		if !strings.Contains(xErr, "Step 5") {
+			t.Errorf("n1x %v: expected stderr to mention 'Step 5', got %q", args, xErr)
+		}
+	}
 }
