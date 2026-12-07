@@ -20,6 +20,17 @@
   - `.agent/docs/`: 設計・仕様・調査などの詳細ドキュメント
   - `.agent/rules/agent-context.md`: Antigravity が自動読み込みして `.agent/` 配下の参照を徹底するための常時ルール
 
+## 技術選定・アーキテクチャ前提
+
+- **実装言語**: Go（ローカル環境: `go 1.27.4`、モジュール: `github.com/tako-dayo8/n1`）
+- **外部ライブラリ方針**: Cobra・TOML パーサ・SemVer 等、一般的な Go エコシステムを積極的に活用する
+- **ロックファイル (`n1.lock`)**: TOML 形式。物理パス非依存の論理依存グラフを記録（`[root]` スナップショット＋ソート済み `[[packages]]`）
+- **`node_modules` 配置**: `Resolver` / `Store` / `Linker` インターフェースで分離。Phase 1 は `HoistedLinker`（フラット＋衝突時ネスト、ハードリンク＋コピーフォールバック）とし、Phase 2 以降で Strict（pnpm 型）へ変更・選択式対応可能にする
+- **MVP 互換ライン**: `.bin` 生成は MVP 対応、`optionalDependencies`（`os`/`cpu` フィルタ含む）・`peerDependencies`・ライフサイクルスクリプト・`pre/post` フックは Phase 2 以降
+- **シム・実行構成**: 透過シムは `node` のみ。パッケージ即実行は独立コマンド `n1x`（`~/.n1/bin/n1x -> n1`、`uv`/`uvx` 方式、`n1 x` と実装共有）。`npx` / `npm` シムは作成しない
+- **Node 自動検出優先順位**: `.node-version` → `.nvmrc` → `package.json (engines.node)` → `~/.n1/default-version`（`n1 use -g`）→ 未設定時は最新 LTS 自動取得
+- **仕様書**: `.agent/docs/SPEC.md` に集約管理
+
 ## 決定事項ログ
 
 | 日付 | 内容 | 理由・背景 |
@@ -29,3 +40,4 @@
 | 2026-12-07 | コミットメッセージ形式を `<変更箇所>: <内容>`（例: `git: ignore lock file`, `cli: update ux`）に統一 | ユーザーからのルール指示 |
 | 2026-12-07 | コーディング時のマルチエージェント開発体制を制定（規模別自動調整・事前設計・完全隔離コーダー・コーダー毎レビュアー・独立テスト徹底型テスター・統合ゲート・最大2〜3回差し戻し・難易度別モデル割当・ドキュメント自動同期） | `/grill-me` での要件すり合わせ結果（詳細は `.agent/docs/coding-workflow.md`） |
 | 2026-12-07 | Antigravity 環境では `swarm` 優先でマルチエージェント体制を運用するルールを追記（`/swarm` 未起動時は案内または `invoke_subagent` へフォールバック） | ユーザーからの追加指示と Antigravity の `swarm` 起動制約を踏まえた運用設計 |
+| 2026-12-07 | `n1` / `n1x` の Phase 1 (MVP) 仕様書を `.agent/docs/SPEC.md` に策定（Go + Cobra 等エコシステム、TOML `n1.lock`、`HoistedLinker`＋将来切替可能な `Linker` 分離、`.bin` のみ MVP 対応、`node` シム＋独立 `n1x`、Step 1〜5 マイルストーン） | ユーザーとの要件すり合わせ完了に基づく正式仕様化 |
