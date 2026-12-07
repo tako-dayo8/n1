@@ -26,3 +26,4 @@
 | :--- | :--- | :--- |
 | 2026-12-07 | Git リポジトリを初期化し、`origin` に `git@github.com:tako-dayo8/n1.git` を設定（`--object-format=sha256`, ブランチ `main`） | リモートリポジトリが SHA-256 かつデフォルトブランチ `main` だったため |
 | 2026-12-07 | `.agent/` 配下に `RULE.md`, `MEMORY.md`, `TASKS.md`, `docs/`, `rules/` を整備 | セッションを跨いでルール・記憶・タスク・資料を継続管理するため |
+| 2026-12-07 | コミットメッセージ形式を `<変更箇所>: <内容>`（例: `git: ignore lock file`, `cli: update ux`）に統一 | ユーザーからのルール指示 |

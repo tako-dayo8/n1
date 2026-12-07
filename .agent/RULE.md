@@ -14,6 +14,8 @@
 ## 2. Git 運用ルール
 
 - リモートリポジトリ (`origin`): `git@github.com:tako-dayo8/n1.git`
+- コミットメッセージは **`<変更箇所>: <内容>`** の形式とする（Conventional Commits の `chore:` や `feat:` ではなく、`go`・`git`・`cli`・`agent` などの変更箇所・コンポーネント名をプレフィックスにする）。
+  - 例: `git: ignore lock file`、`cli: update ux`、`agent: update commit message rule`
 - 破壊的な Git 操作（`push --force`, `reset --hard` 等）はユーザーの明示的な許可なく実行しない。
 - コミットやプッシュはユーザーの指示があるか、明確に合意されたタイミングで実施する。
 
