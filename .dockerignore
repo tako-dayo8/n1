@@ -1,0 +1,25 @@
+# Version control & agent metadata
+.git
+.gitignore
+.agent
+
+# Local compiled binaries
+n1
+n1.exe
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Test & temporary artifacts
+*.test
+*.out
+coverage*
+*.log
+tmp/
+.tmp/
+.DS_Store
+
+# Docker files
+Dockerfile
+.dockerignore

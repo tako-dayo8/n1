@@ -122,7 +122,7 @@
 | `n1 use <version>` | 指定バージョンを解決し、未インストールなら取得・検証・展開する。カレントディレクトリの `.node-version` に解決済み厳密バージョン（例: `22.11.0`）を書き込む。 |
 | `n1 use -g <version>` / `--global` | 上記と同様に取得・展開し、`~/.n1/default-version` を更新する。 |
 | `n1 list` (`n1 ls`) | `~/.n1/toolchains/` にインストール済みの Node バージョン一覧をソート表示し、現在アクティブなバージョンとその解決元（例: `.node-version`, `default`, `engines.node`）をハイライト表示する。 |
-| `n1 setup` | `~/.n1` の必要ディレクトリを作成し、`~/.n1/bin/` にシム（`node`, `n1x`）を配置する。ユーザーのシェルに応じた `PATH` 設定案内を表示する。 |
+| `n1 setup [--no-modify-path]` | `~/.n1` の必要ディレクトリを作成し、`~/.n1/bin/` にシム（`node`, `n1x`、Step 3）を配置する。ユーザーのシェル（`bash` / `zsh` / `fish` / POSIX `.profile`、Windows はユーザー環境変数 `Path`）へ `~/.n1/bin` の PATH 設定を冪等に自動追記する（`--no-modify-path` 指定時は手動案内のみ表示）。 |
 
 ---
 
@@ -132,7 +132,7 @@
 
 | コマンド | 動作仕様 |
 | :--- | :--- |
-| `n1 init [-y]` | カレントディレクトリに最小限の `package.json`（`name`, `version`, `private` or `scripts`）を生成する。すでに `package.json` が存在する場合は上書きせずエラーとする。 |
+| `n1 init [project-name] [-y]` | 最小限の `package.json`（`name`, `version`, `private`, `scripts`）を生成する。`project-name`（パス可）を指定した場合はそのディレクトリを作成してその中に生成し、省略時はカレントディレクトリに生成する。対象ディレクトリにすでに `package.json` が存在する場合は上書きせずエラーとする。 |
 | `n1 add <pkg...> [-D\|--save-dev]` | 指定パッケージ（`<name>` または `<name>@<range-or-version>`）のメタデータを取得・解決し、`package.json`（`dependencies` または `-D` 時は `devDependencies`）へ追加する。依存ツリー全体を再解決して `n1.lock` を更新し、並列 DL＆展開＆リンクで `node_modules` を最新化する。 |
 | `n1 install` (`n1 i`) `[--frozen-lockfile]` | プロジェクトの `node_modules` を構築する。<br>1. `n1.lock` が存在し、`package.json` の依存宣言（`dependencies` + `devDependencies`）と `[root]` スナップショットが一致していれば、ロック通り並列 DL＆リンクを実行。<br>2. `n1.lock` と `package.json` に差分がある、または `n1.lock` が存在しない場合：<br>　- 通常時: 自動で再解決し `n1.lock` を更新してから構築。<br>　- `--frozen-lockfile` 指定時: ロック不一致／欠損エラーとして終了コード 1 で終了。 |
 | `n1 remove <pkg...>` (`n1 rm`) | `package.json` の `dependencies` / `devDependencies` から指定パッケージを削除し、依存グラフを再解決する。不要になった孤立間接依存も含めて `n1.lock` と `node_modules` から削除する。 |

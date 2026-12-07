@@ -666,6 +666,130 @@ func TestInit(t *testing.T) {
 			t.Fatalf("second Init(\"\") err = %v, want errors.Is(_, ErrAlreadyExists)", err)
 		}
 	})
+
+	t.Run("creates non-existent target directory and writes package.json", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "my-app")
+
+		pkg, err := project.Init(dir)
+		if err != nil {
+			t.Fatalf("Init(%q) unexpected error: %v", dir, err)
+		}
+		if pkg == nil {
+			t.Fatal("Init returned nil *PackageJSON")
+		}
+		if pkg.Name != "my-app" {
+			t.Errorf("pkg.Name = %q, want %q", pkg.Name, "my-app")
+		}
+		if pkg.Version != "1.0.0" {
+			t.Errorf("pkg.Version = %q, want %q", pkg.Version, "1.0.0")
+		}
+		if !pkg.Private {
+			t.Errorf("pkg.Private = false, want true")
+		}
+		if pkg.Scripts == nil {
+			t.Errorf("pkg.Scripts = nil, want non-nil map")
+		}
+
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("Stat(%q): %v", dir, err)
+		}
+		if !info.IsDir() {
+			t.Fatalf("expected %q to be a directory", dir)
+		}
+
+		raw, err := os.ReadFile(filepath.Join(dir, project.PackageJSONFile))
+		if err != nil {
+			t.Fatalf("ReadFile package.json: %v", err)
+		}
+		if !json.Valid(raw) {
+			t.Fatalf("generated package.json is not valid JSON:\n%s", string(raw))
+		}
+		if !strings.HasSuffix(string(raw), "\n") {
+			t.Errorf("generated package.json missing trailing newline")
+		}
+
+		readBack, err := project.ReadPackageJSON(dir)
+		if err != nil {
+			t.Fatalf("ReadPackageJSON after Init: %v", err)
+		}
+		if readBack.Name != "my-app" || readBack.Version != "1.0.0" || !readBack.Private {
+			t.Fatalf("ReadPackageJSON mismatch after Init: %#v", readBack)
+		}
+	})
+
+	t.Run("creates nested non-existent directories and writes package.json", func(t *testing.T) {
+		root := t.TempDir()
+		parentDir := filepath.Join(root, "apps")
+		dir := filepath.Join(parentDir, "web-app")
+
+		pkg, err := project.Init(dir)
+		if err != nil {
+			t.Fatalf("Init(%q) unexpected error: %v", dir, err)
+		}
+		if pkg == nil {
+			t.Fatal("Init returned nil *PackageJSON")
+		}
+		if pkg.Name != "web-app" {
+			t.Errorf("pkg.Name = %q, want %q", pkg.Name, "web-app")
+		}
+		if pkg.Version != "1.0.0" {
+			t.Errorf("pkg.Version = %q, want %q", pkg.Version, "1.0.0")
+		}
+		if !pkg.Private {
+			t.Errorf("pkg.Private = false, want true")
+		}
+
+		for _, d := range []string{parentDir, dir} {
+			info, err := os.Stat(d)
+			if err != nil {
+				t.Fatalf("Stat(%q): %v", d, err)
+			}
+			if !info.IsDir() {
+				t.Fatalf("expected %q to be a directory", d)
+			}
+		}
+
+		readBack, err := project.ReadPackageJSON(dir)
+		if err != nil {
+			t.Fatalf("ReadPackageJSON after Init: %v", err)
+		}
+		if readBack.Name != "web-app" || readBack.Version != "1.0.0" || !readBack.Private {
+			t.Fatalf("ReadPackageJSON mismatch after Init: %#v", readBack)
+		}
+	})
+
+	t.Run("returns error and preserves file when target path is a regular file", func(t *testing.T) {
+		filePath := filepath.Join(t.TempDir(), "existing-file")
+		original := []byte("original file content\n")
+		if err := os.WriteFile(filePath, original, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		pkg, err := project.Init(filePath)
+		if err == nil {
+			t.Fatalf("Init(%q) expected error for regular file target, got nil (pkg=%#v)", filePath, pkg)
+		}
+		if pkg != nil {
+			t.Fatalf("Init(%q) returned non-nil pkg on error: %#v", filePath, pkg)
+		}
+
+		info, err := os.Stat(filePath)
+		if err != nil {
+			t.Fatalf("Stat(%q) after failed Init: %v", filePath, err)
+		}
+		if info.IsDir() {
+			t.Fatalf("target path %q was replaced with a directory", filePath)
+		}
+
+		after, err := os.ReadFile(filePath)
+		if err != nil {
+			t.Fatalf("ReadFile(%q) after failed Init: %v", filePath, err)
+		}
+		if !bytes.Equal(after, original) {
+			t.Fatalf("existing file was modified!\n got: %q\nwant: %q", string(after), string(original))
+		}
+	})
 }
 
 func writeFile(t *testing.T, path, content string) {

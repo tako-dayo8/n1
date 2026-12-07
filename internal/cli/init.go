@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/tako-dayo8/n1/internal/project"
@@ -14,22 +15,34 @@ func newInitCmd(opts Options) *cobra.Command {
 	var yes bool
 
 	cmd := &cobra.Command{
-		Use:   "init",
-		Short: "Initialize a new package.json in the current directory",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			workDir := opts.WorkDir
-			if workDir == "" {
+		Use:   "init [project-name]",
+		Short: "Initialize a new package.json (optionally creating a project directory)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			baseDir := opts.WorkDir
+			if baseDir == "" {
 				var err error
-				workDir, err = os.Getwd()
+				baseDir, err = os.Getwd()
 				if err != nil {
 					return fmt.Errorf("get working directory: %w", err)
 				}
 			}
 
-			absDir, err := filepath.Abs(workDir)
+			targetDir := baseDir
+			if len(args) == 1 {
+				if strings.TrimSpace(args[0]) == "" {
+					return errors.New("project name cannot be empty")
+				}
+				if filepath.IsAbs(args[0]) {
+					targetDir = args[0]
+				} else {
+					targetDir = filepath.Join(baseDir, args[0])
+				}
+			}
+
+			absDir, err := filepath.Abs(targetDir)
 			if err != nil {
-				return fmt.Errorf("resolve working directory %q: %w", workDir, err)
+				return fmt.Errorf("resolve target directory %q: %w", targetDir, err)
 			}
 			absDir = filepath.Clean(absDir)
 			pkgPath := filepath.Join(absDir, project.PackageJSONFile)

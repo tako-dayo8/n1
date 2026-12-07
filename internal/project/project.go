@@ -182,11 +182,25 @@ func DefaultPackageName(dir string) string {
 }
 
 // Init creates a minimal package.json in dir (or the current working directory if empty).
+// If dir does not exist yet, it is created along with any missing parent directories.
 // If package.json already exists, it returns ErrAlreadyExists without overwriting.
 func Init(dir string) (*PackageJSON, error) {
 	absDir, err := normalizeDir(dir)
 	if err != nil {
 		return nil, err
+	}
+
+	info, err := os.Stat(absDir)
+	if err == nil {
+		if !info.IsDir() {
+			return nil, fmt.Errorf("target path %s exists and is not a directory", absDir)
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(absDir, 0o755); err != nil {
+			return nil, fmt.Errorf("create directory %s: %w", absDir, err)
+		}
+	} else {
+		return nil, fmt.Errorf("stat %s: %w", absDir, err)
 	}
 
 	target := filepath.Join(absDir, PackageJSONFile)
