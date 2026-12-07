@@ -27,9 +27,10 @@ const (
 // Manager orchestrates Node.js toolchain discovery, resolution, installation,
 // and version pinning under an n1 configuration.
 type Manager struct {
-	Config   *config.Config
-	Client   *http.Client
-	Platform Platform
+	Config         *config.Config
+	Client         *http.Client
+	Platform       Platform
+	ProgressWriter io.Writer
 }
 
 // InstalledVersion describes a Node.js toolchain installed on disk.
@@ -367,6 +368,9 @@ func (m *Manager) List(ctx context.Context, startDir string, opts ListOptions) (
 			if parseErr != nil {
 				continue
 			}
+			if v.Prerelease() != "" {
+				continue
+			}
 			major := v.Major()
 			if major < MinDefaultAvailableMajor {
 				continue
@@ -500,7 +504,7 @@ func (m *Manager) EnsureVersion(ctx context.Context, spec string) (*InstalledVer
 	}
 
 	p := m.platform()
-	dir, err := DownloadAndInstall(
+	dir, err := DownloadAndInstallWithProgress(
 		ctx,
 		m.httpClient(),
 		m.Config.NodeMirror,
@@ -508,6 +512,7 @@ func (m *Manager) EnsureVersion(ctx context.Context, spec string) (*InstalledVer
 		p,
 		m.Config.ToolchainsDir(),
 		m.Config.TmpDir(),
+		NewProgressReporter(m.ProgressWriter),
 	)
 	if err != nil {
 		return nil, err
@@ -620,7 +625,7 @@ func (m *Manager) EnsureActive(ctx context.Context, startDir string, noticeWrite
 			return nil, err
 		}
 		p := m.platform()
-		dir, err := DownloadAndInstall(
+		dir, err := DownloadAndInstallWithProgress(
 			ctx,
 			m.httpClient(),
 			m.Config.NodeMirror,
@@ -628,6 +633,7 @@ func (m *Manager) EnsureActive(ctx context.Context, startDir string, noticeWrite
 			p,
 			m.Config.ToolchainsDir(),
 			m.Config.TmpDir(),
+			NewProgressReporter(m.ProgressWriter),
 		)
 		if err != nil {
 			return nil, err

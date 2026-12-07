@@ -622,6 +622,55 @@ func TestResolveVersion(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("prerelease filtering and explicit prerelease resolution", func(t *testing.T) {
+		releasesWithAlpha := []toolchain.Release{
+			{Version: "v27.0.0-alpha.0.2.0", Date: "2026-11-01", LTS: ""},
+			{Version: "v26.14.0", Date: "2026-10-29", LTS: "Krypton"},
+			{Version: "v24.10.0", Date: "2025-10-20", LTS: "Jod"},
+		}
+		reversedAlpha := reverseReleases(releasesWithAlpha)
+
+		for orderName, rels := range map[string][]toolchain.Release{
+			"unsorted": releasesWithAlpha,
+			"reversed": reversedAlpha,
+		} {
+			// latest, node, current must select highest stable v26.14.0, NOT v27.0.0-alpha.0.2.0.
+			for _, alias := range []string{"latest", "node", "current", "LATEST", "lts", "lts/*"} {
+				got, err := toolchain.ResolveVersion(alias, rels)
+				if err != nil {
+					t.Fatalf("[%s] ResolveVersion(%q) unexpected error: %v", orderName, alias, err)
+				}
+				if got.CleanVersion() != "26.14.0" {
+					t.Errorf("[%s] ResolveVersion(%q) = %q, want %q (must exclude prerelease)", orderName, alias, got.CleanVersion(), "26.14.0")
+				}
+			}
+
+			// Partial major/minor matching only a prerelease must return ErrVersionNotFound.
+			for _, partial := range []string{"27", "v27", "27.0", "v27.0"} {
+				got, err := toolchain.ResolveVersion(partial, rels)
+				if !errors.Is(err, toolchain.ErrVersionNotFound) {
+					t.Errorf("[%s] ResolveVersion(%q) = (%+v, %v), want ErrVersionNotFound", orderName, partial, got, err)
+				}
+			}
+
+			// Explicit prerelease version resolves cleanly with or without leading "v".
+			for _, explicit := range []string{"27.0.0-alpha.0.2.0", "v27.0.0-alpha.0.2.0", "  v27.0.0-alpha.0.2.0  "} {
+				got, err := toolchain.ResolveVersion(explicit, rels)
+				if err != nil {
+					t.Fatalf("[%s] ResolveVersion(%q) unexpected error: %v", orderName, explicit, err)
+				}
+				if got.CleanVersion() != "27.0.0-alpha.0.2.0" {
+					t.Errorf("[%s] ResolveVersion(%q) = %q, want %q", orderName, explicit, got.CleanVersion(), "27.0.0-alpha.0.2.0")
+				}
+			}
+
+			// Non-existent explicit prerelease returns ErrVersionNotFound.
+			if _, err := toolchain.ResolveVersion("27.0.0-alpha.9.9.9", rels); !errors.Is(err, toolchain.ErrVersionNotFound) {
+				t.Errorf("[%s] ResolveVersion(unknown prerelease) err = %v, want ErrVersionNotFound", orderName, err)
+			}
+		}
+	})
 }
 
 func TestDetectVersionSpec(t *testing.T) {

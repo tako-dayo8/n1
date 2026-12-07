@@ -40,7 +40,9 @@ func newNodeInstallCmd() *cobra.Command {
 				return fmt.Errorf("load config: %w", err)
 			}
 
-			installed, err := toolchain.NewManager(cfg).EnsureVersion(cmd.Context(), spec)
+			mgr := toolchain.NewManager(cfg)
+			mgr.ProgressWriter = cmd.ErrOrStderr()
+			installed, err := mgr.EnsureVersion(cmd.Context(), spec)
 			if err != nil {
 				return err
 			}

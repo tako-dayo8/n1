@@ -63,8 +63,8 @@ func ResolveVersion(spec string, releases []Release) (*Release, error) {
 	// 1. Aliases (case-insensitive)
 	switch lower {
 	case "latest", "node", "current":
-		best, ok := pickHighestRelease(releases, func(Release, *semver.Version) bool {
-			return true
+		best, ok := pickHighestRelease(releases, func(_ Release, v *semver.Version) bool {
+			return v.Prerelease() == ""
 		})
 		if !ok {
 			return nil, fmt.Errorf("%w: %s", ErrVersionNotFound, trimmed)
@@ -95,7 +95,7 @@ func ResolveVersion(spec string, releases []Release) (*Release, error) {
 		return best, nil
 	}
 
-	// 2. Exact version (e.g. 22.11.0, v22.11.0)
+	// 2. Exact version (e.g. 22.11.0, v22.11.0, or exact prerelease 27.0.0-alpha.0.2.0)
 	if exact, ok := NormalizeExactVersion(trimmed); ok {
 		for _, r := range releases {
 			if r.CleanVersion() == exact {
@@ -105,10 +105,22 @@ func ResolveVersion(spec string, releases []Release) (*Release, error) {
 		}
 		return nil, fmt.Errorf("%w: %s", ErrVersionNotFound, trimmed)
 	}
+	if exactPre, ok := exactPrereleaseVersion(trimmed); ok {
+		for _, r := range releases {
+			if r.CleanVersion() == exactPre {
+				match := r
+				return &match, nil
+			}
+		}
+		return nil, fmt.Errorf("%w: %s", ErrVersionNotFound, trimmed)
+	}
 
-	// 3. Partial major or major.minor (e.g. 22, v22, 22.11, v22.11)
+	// 3. Partial major or major.minor (e.g. 22, v22, 22.11, v22.11) — stable releases only
 	if major, minor, hasMinor, ok := parsePartialVersion(trimmed); ok {
 		best, found := pickHighestRelease(releases, func(_ Release, v *semver.Version) bool {
+			if v.Prerelease() != "" {
+				return false
+			}
 			if v.Major() != major {
 				return false
 			}
@@ -196,6 +208,17 @@ func parseSemver(raw string) (*semver.Version, error) {
 		return nil, errors.New("empty version")
 	}
 	return semver.NewVersion(clean)
+}
+
+func exactPrereleaseVersion(spec string) (string, bool) {
+	if strings.ContainsAny(spec, " \t\r\n<>=~^*|,!") {
+		return "", false
+	}
+	v, err := parseSemver(spec)
+	if err != nil || v.Prerelease() == "" {
+		return "", false
+	}
+	return strings.TrimPrefix(spec, "v"), true
 }
 
 func parsePartialVersion(spec string) (major, minor uint64, hasMinor, ok bool) {

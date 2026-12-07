@@ -39,6 +39,7 @@ func newUseCmd(opts Options) *cobra.Command {
 			}
 
 			mgr := toolchain.NewManager(cfg)
+			mgr.ProgressWriter = cmd.ErrOrStderr()
 			installed, writtenPath, err := mgr.Use(cmd.Context(), spec, workDir, global)
 			if err != nil {
 				return err

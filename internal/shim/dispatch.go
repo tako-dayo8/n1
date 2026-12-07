@@ -114,6 +114,7 @@ func RunNodeShim(ctx context.Context, args []string, workDir string, stderr io.W
 	}
 
 	mgr := toolchain.NewManager(cfg)
+	mgr.ProgressWriter = stderr
 	res, err := mgr.EnsureActive(ctx, workDir, stderr)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "n1: %v\n", err)

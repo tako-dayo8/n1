@@ -740,6 +740,26 @@ func firstPathEntry(env []string) (string, bool) {
 	return "", false
 }
 
+func assertShimProgressStderr(t *testing.T, stderr, version string) {
+	t.Helper()
+	if strings.Contains(stderr, "\r") {
+		t.Errorf("expected non-TTY shim stderr without carriage return, got %q", stderr)
+	}
+	if strings.Contains(stderr, "\033") {
+		t.Errorf("expected non-TTY shim stderr without ANSI escapes, got %q", stderr)
+	}
+	for _, want := range []string{
+		"Downloading Node.js v" + version,
+		"Downloaded Node.js v" + version,
+		"Verifying SHA-256...",
+		"Extracting Node.js v" + version + "...",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("expected shim stderr to contain %q, got:\n%s", want, stderr)
+		}
+	}
+}
+
 func TestRunNodeShim(t *testing.T) {
 	defaultReleases := []mockNodeRelease{
 		{Version: "v23.5.0", Date: "2025-01-01", LTS: false},
@@ -774,9 +794,7 @@ func TestRunNodeShim(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("RunNodeShim() exit code = %d, want 0 (stderr=%q)", code, stderr.String())
 		}
-		if stderr.Len() != 0 {
-			t.Errorf("unexpected stderr on pinned version: %q", stderr.String())
-		}
+		assertShimProgressStderr(t, stderr.String(), "20.18.0")
 		if mirror.archiveHits.Load() != 1 {
 			t.Errorf("archiveHits = %d, want 1", mirror.archiveHits.Load())
 		}
@@ -808,6 +826,9 @@ func TestRunNodeShim(t *testing.T) {
 		if code2 != 42 {
 			t.Fatalf("RunNodeShim() second call exit code = %d, want 42 (stderr=%q)", code2, stderr.String())
 		}
+		if stderr.Len() != 0 {
+			t.Errorf("expected empty stderr on cached re-exec, got %q", stderr.String())
+		}
 		if mirror.archiveHits.Load() != 1 {
 			t.Errorf("archiveHits after cached run = %d, want 1", mirror.archiveHits.Load())
 		}
@@ -838,6 +859,7 @@ func TestRunNodeShim(t *testing.T) {
 		if code1 != 0 {
 			t.Fatalf("first RunNodeShim() = %d, stderr=%q", code1, stderr.String())
 		}
+		assertShimProgressStderr(t, stderr.String(), "20.18.0")
 
 		// Switch pinned version to 22.12.0.
 		if err := os.WriteFile(nodeVerFile, []byte("22.12.0\n"), 0o644); err != nil {
@@ -853,6 +875,7 @@ func TestRunNodeShim(t *testing.T) {
 		if code2 != 0 {
 			t.Fatalf("second RunNodeShim() = %d, stderr=%q", code2, stderr.String())
 		}
+		assertShimProgressStderr(t, stderr.String(), "22.12.0")
 
 		wantBin1, wantPath1 := expectedToolchainPaths(t, n1Home, "20.18.0")
 		wantBin2, wantPath2 := expectedToolchainPaths(t, n1Home, "22.12.0")
@@ -909,6 +932,7 @@ func TestRunNodeShim(t *testing.T) {
 		if !strings.Contains(notice, "LTS") || !strings.Contains(notice, "22.12.0") {
 			t.Errorf("stderr notice = %q, want mention of LTS fallback and version 22.12.0", notice)
 		}
+		assertShimProgressStderr(t, notice, "22.12.0")
 	})
 
 	t.Run("error from ExecFunc prints error to stderr and returns non-zero", func(t *testing.T) {

@@ -53,3 +53,4 @@
 | 2026-12-07 | Step 2（`internal/toolchain` 全モジュール・`n1 use [-g]`・`n1 list`/`ls`・`Dockerfile` へ `libatomic1` 追加）を `/swarm` で実装・レビュー・独立テスト・実 Node.js (`v26.14.0`) Docker 疎通まで完了 | 仕様書 §7 Step 2 の完了条件 (DoD) を充足 |
 | 2026-12-07 | `n1 list` を案B（`Installed:` / `Available:` セクション分割＋`--installed`/`--lts`/`--all`）へ拡張し、切替なし Node.js ダウンロードは役割分離のため `n1 node install <version>` とした（`n1 install` は Step 4 パッケージ依存インストール専念） | ユーザーとの仕様調整に基づくコマンド責務分離と UX 改善 |
 | 2026-12-07 | Step 3（`internal/shim`、`cmd/n1/main.go` の `argv[0]` ディスパッチ、`n1 setup` での `node`/`n1x` シム生成、Unix `syscall.Exec` / Windows 子プロセス実行）を実装・レビュー・独立テスト・Docker 実 Node 透過切替確認まで完了 | 仕様書 §7 Step 3 の完了条件 (DoD) を充足 |
+| 2026-12-08 | `nodejs.org/dist/index.json` のプレリリース（`v27.0.0-alpha.*`）を調査し、`n1 list`（デフォルト）および `ResolveVersion`（`latest`/部分指定）からプレリリースを除外（`--all` / 明示完全指定は対応）。あわせて Node.js ダウンロード時の進捗バー（TTY プログレスバー／非 TTY フェーズログ、`stderr` 出力）を追加 | ユーザーの確認・改善要望に基づく安全性・UX 強化 |

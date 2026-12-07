@@ -1020,6 +1020,26 @@ func seedInstalledNode(t *testing.T, n1Home, version string) string {
 	return nodeBin
 }
 
+func assertDownloadProgressStderr(t *testing.T, stderr, version string) {
+	t.Helper()
+	if strings.Contains(stderr, "\r") {
+		t.Errorf("expected non-TTY stderr without carriage return, got %q", stderr)
+	}
+	if strings.Contains(stderr, "\033") {
+		t.Errorf("expected non-TTY stderr without ANSI escapes, got %q", stderr)
+	}
+	for _, want := range []string{
+		"Downloading Node.js v" + version,
+		"Downloaded Node.js v" + version,
+		"Verifying SHA-256...",
+		"Extracting Node.js v" + version + "...",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("expected stderr to contain %q, got:\n%s", want, stderr)
+		}
+	}
+}
+
 func TestUseCommand(t *testing.T) {
 	localCases := []struct {
 		name        string
@@ -1042,8 +1062,9 @@ func TestUseCommand(t *testing.T) {
 			if err != nil {
 				t.Fatalf("n1 use %s failed: %v (stderr: %q)", tc.spec, err, stderr)
 			}
-			if stderr != "" {
-				t.Errorf("expected empty stderr, got %q", stderr)
+			assertDownloadProgressStderr(t, stderr, tc.wantVersion)
+			if strings.Contains(stdout, "Downloading") {
+				t.Errorf("expected stdout to stay clean of download progress, got %q", stdout)
 			}
 
 			nodeVersionPath := filepath.Join(workDir, ".node-version")
@@ -1066,6 +1087,18 @@ func TestUseCommand(t *testing.T) {
 			if !strings.Contains(stdout, nodeVersionPath) {
 				t.Errorf("expected stdout to mention %s; got:\n%s", nodeVersionPath, stdout)
 			}
+
+			// Cached second run must emit empty stderr while stdout stays clean.
+			stdout2, stderr2, err := executeCmd(cli.Options{WorkDir: workDir}, "use", tc.spec)
+			if err != nil {
+				t.Fatalf("second cached n1 use %s failed: %v (stderr: %q)", tc.spec, err, stderr2)
+			}
+			if stderr2 != "" {
+				t.Errorf("expected empty stderr on cached n1 use %s, got %q", tc.spec, stderr2)
+			}
+			if !strings.Contains(stdout2, "v"+tc.wantVersion) {
+				t.Errorf("expected cached stdout to mention v%s; got:\n%s", tc.wantVersion, stdout2)
+			}
 		})
 	}
 
@@ -1081,8 +1114,9 @@ func TestUseCommand(t *testing.T) {
 				if err != nil {
 					t.Fatalf("n1 use %s 20 failed: %v (stderr: %q)", flag, err, stderr)
 				}
-				if stderr != "" {
-					t.Errorf("expected empty stderr, got %q", stderr)
+				assertDownloadProgressStderr(t, stderr, "20.18.0")
+				if strings.Contains(stdout, "Downloading") {
+					t.Errorf("expected stdout to stay clean of download progress, got %q", stdout)
 				}
 
 				defaultFile := filepath.Join(n1Home, "default-version")
@@ -1104,6 +1138,15 @@ func TestUseCommand(t *testing.T) {
 				}
 				if !strings.Contains(stdout, "v20.18.0") || !strings.Contains(stdout, defaultFile) {
 					t.Errorf("expected stdout to mention v20.18.0 and %s; got:\n%s", defaultFile, stdout)
+				}
+
+				// Cached second run must stay silent on stderr.
+				_, stderr2, err := executeCmd(cli.Options{WorkDir: workDir}, "use", flag, "20")
+				if err != nil {
+					t.Fatalf("cached n1 use %s 20 failed: %v (stderr: %q)", flag, err, stderr2)
+				}
+				if stderr2 != "" {
+					t.Errorf("expected empty stderr on cached n1 use %s 20, got %q", flag, stderr2)
 				}
 			})
 		}
@@ -1426,8 +1469,9 @@ func TestNodeInstallCommand(t *testing.T) {
 			if err != nil {
 				t.Fatalf("n1 %v failed: %v (stderr: %q)", tc.args, err, stderr)
 			}
-			if stderr != "" {
-				t.Errorf("expected empty stderr, got %q", stderr)
+			assertDownloadProgressStderr(t, stderr, tc.wantVersion)
+			if strings.Contains(stdout, "Downloading") {
+				t.Errorf("expected stdout to stay clean of download progress, got %q", stdout)
 			}
 
 			nodeBin := expectedInstalledNodeBin(t, n1Home, tc.wantVersion)
@@ -1448,6 +1492,18 @@ func TestNodeInstallCommand(t *testing.T) {
 			}
 			if !strings.Contains(stdout, filepath.Join(n1Home, "toolchains")) {
 				t.Errorf("expected stdout to mention toolchains dir; got:\n%s", stdout)
+			}
+
+			// Cached second run must emit empty stderr while stdout stays clean.
+			stdout2, stderr2, err := executeCmd(cli.Options{WorkDir: workDir}, tc.args...)
+			if err != nil {
+				t.Fatalf("second cached n1 %v failed: %v (stderr: %q)", tc.args, err, stderr2)
+			}
+			if stderr2 != "" {
+				t.Errorf("expected empty stderr on cached n1 %v, got %q", tc.args, stderr2)
+			}
+			if !strings.Contains(stdout2, "v"+tc.wantVersion) {
+				t.Errorf("expected cached stdout to mention v%s; got:\n%s", tc.wantVersion, stdout2)
 			}
 		})
 	}
@@ -1811,11 +1867,12 @@ func TestBinaryE2E(t *testing.T) {
 		if niCode != 0 {
 			t.Fatalf("n1 node install 20 exit code = %d, want 0 (stderr: %q)", niCode, niErr)
 		}
-		if niErr != "" {
-			t.Errorf("expected empty stderr for n1 node install 20, got %q", niErr)
-		}
+		assertDownloadProgressStderr(t, niErr, "20.18.0")
 		if !strings.Contains(niOut, "v20.18.0") {
 			t.Errorf("expected n1 node install 20 stdout to mention v20.18.0; got:\n%s", niOut)
+		}
+		if strings.Contains(niOut, "Downloading") {
+			t.Errorf("expected n1 node install 20 stdout to stay clean of progress; got:\n%s", niOut)
 		}
 		nodeBin20 := expectedInstalledNodeBin(t, tcN1Home, "20.18.0")
 		if _, err := os.Stat(nodeBin20); err != nil {
@@ -1835,11 +1892,12 @@ func TestBinaryE2E(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("n1 use 22 exit code = %d, want 0 (stderr: %q)", code, stderr)
 		}
-		if stderr != "" {
-			t.Errorf("expected empty stderr for n1 use 22, got %q", stderr)
-		}
+		assertDownloadProgressStderr(t, stderr, "22.11.0")
 		if !strings.Contains(stdout, "v22.11.0") {
 			t.Errorf("expected n1 use 22 stdout to mention v22.11.0; got:\n%s", stdout)
+		}
+		if strings.Contains(stdout, "Downloading") {
+			t.Errorf("expected n1 use 22 stdout to stay clean of progress; got:\n%s", stdout)
 		}
 
 		rawNV, err := os.ReadFile(nodeVersionPath)
@@ -2148,9 +2206,7 @@ func TestShimBinaryE2E(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("node shim -v (22.11.0) exit code = %d, want 0 (stderr: %q)", code, stderr)
 	}
-	if stderr != "" {
-		t.Errorf("expected empty stderr for node shim -v with .node-version, got %q", stderr)
-	}
+	assertDownloadProgressStderr(t, stderr, "22.11.0")
 	if stdout != "v22.11.0\n" {
 		t.Errorf("node shim -v stdout = %q, want %q", stdout, "v22.11.0\n")
 	}
@@ -2216,9 +2272,7 @@ func TestShimBinaryE2E(t *testing.T) {
 	if swCode != 0 {
 		t.Fatalf("node shim -v (20.18.0) exit code = %d, want 0 (stderr: %q)", swCode, swErr)
 	}
-	if swErr != "" {
-		t.Errorf("expected empty stderr after switching to 20.18.0, got %q", swErr)
-	}
+	assertDownloadProgressStderr(t, swErr, "20.18.0")
 	if !strings.HasPrefix(swOut, "v20.18.0\n") {
 		t.Errorf("expected stdout to start with %q; got:\n%s", "v20.18.0\n", swOut)
 	}

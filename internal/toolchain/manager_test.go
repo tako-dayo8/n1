@@ -1285,4 +1285,126 @@ func TestManager_List(t *testing.T) {
 			t.Errorf("res.Active = %+v, want version=22.11.0 installed=true", res.Active)
 		}
 	})
+
+	t.Run("excludes prereleases by default and includes them with All=true", func(t *testing.T) {
+		platform := toolchain.CurrentPlatform()
+		releases := []mgrMockRelease{
+			{Version: "v27.0.0-alpha.0.2.0", Date: "2026-11-01", LTS: false},
+			{Version: "v26.15.0-alpha.1", Date: "2026-11-02", LTS: false},
+			{Version: "v26.14.0", Date: "2026-10-29", LTS: "Krypton"},
+			{Version: "v22.11.0", Date: "2024-10-29", LTS: "Jod"},
+		}
+		mirror := newMgrMockMirror(t, platform, releases)
+		cfg := mgrNewIsolatedConfig(t, mirror.URL())
+		mgr := toolchain.NewManager(cfg)
+		workDir := t.TempDir()
+
+		defaultRes, err := mgr.List(context.Background(), workDir, toolchain.ListOptions{All: false})
+		if err != nil {
+			t.Fatalf("List(All:false) error = %v", err)
+		}
+		assertStringSliceEqual(t, "Available (default)", listItemVersions(defaultRes.Available), []string{"26.14.0", "22.11.0"})
+
+		allRes, err := mgr.List(context.Background(), workDir, toolchain.ListOptions{All: true})
+		if err != nil {
+			t.Fatalf("List(All:true) error = %v", err)
+		}
+		assertStringSliceEqual(t, "Available (All)", listItemVersions(allRes.Available), []string{
+			"27.0.0-alpha.0.2.0",
+			"26.15.0-alpha.1",
+			"26.14.0",
+			"22.11.0",
+		})
+	})
+}
+
+func TestManager_ProgressWriter(t *testing.T) {
+	t.Run("EnsureVersion writes clean non-TTY progress on fresh download and stays empty on cached fast path", func(t *testing.T) {
+		platform := toolchain.CurrentPlatform()
+		mirror := newMgrMockMirror(t, platform, mgrDefaultReleases())
+		cfg := mgrNewIsolatedConfig(t, mirror.URL())
+		mgr := toolchain.NewManager(cfg)
+
+		var progressBuf bytes.Buffer
+		mgr.ProgressWriter = &progressBuf
+
+		installed, err := mgr.EnsureVersion(context.Background(), "22")
+		if err != nil {
+			t.Fatalf("EnsureVersion(22) fresh error = %v", err)
+		}
+		if installed.Version != "22.11.0" {
+			t.Fatalf("installed.Version = %q, want %q", installed.Version, "22.11.0")
+		}
+
+		out := progressBuf.String()
+		if strings.Contains(out, "\r") || strings.Contains(out, "\033") {
+			t.Errorf("expected clean non-TTY progress without CR/ANSI, got %q", out)
+		}
+		for _, want := range []string{
+			"Downloading Node.js v22.11.0",
+			"Downloaded Node.js v22.11.0",
+			"Verifying SHA-256...",
+			"Extracting Node.js v22.11.0...",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("expected ProgressWriter output to contain %q, got:\n%s", want, out)
+			}
+		}
+
+		// Cached fast path (both exact spec and alias/major spec) must emit ZERO progress output.
+		for _, spec := range []string{"22.11.0", "22"} {
+			progressBuf.Reset()
+			if _, err := mgr.EnsureVersion(context.Background(), spec); err != nil {
+				t.Fatalf("EnsureVersion(%q) cached error = %v", spec, err)
+			}
+			if progressBuf.Len() != 0 {
+				t.Errorf("EnsureVersion(%q) cached emitted unexpected progress %q", spec, progressBuf.String())
+			}
+		}
+	})
+
+	t.Run("EnsureActive writes progress on auto-download and stays silent when already installed", func(t *testing.T) {
+		platform := toolchain.CurrentPlatform()
+		mirror := newMgrMockMirror(t, platform, mgrDefaultReleases())
+		cfg := mgrNewIsolatedConfig(t, mirror.URL())
+		mgr := toolchain.NewManager(cfg)
+		workDir := t.TempDir()
+
+		if err := os.WriteFile(filepath.Join(workDir, ".node-version"), []byte("20.18.0\n"), 0o644); err != nil {
+			t.Fatalf("write .node-version: %v", err)
+		}
+
+		var progressBuf bytes.Buffer
+		var noticeBuf bytes.Buffer
+		mgr.ProgressWriter = &progressBuf
+
+		res, err := mgr.EnsureActive(context.Background(), workDir, &noticeBuf)
+		if err != nil {
+			t.Fatalf("EnsureActive() fresh error = %v", err)
+		}
+		if !res.Installed || res.Version != "20.18.0" {
+			t.Fatalf("res = %+v, want installed v20.18.0", res)
+		}
+		out := progressBuf.String()
+		if strings.Contains(out, "\r") || strings.Contains(out, "\033") {
+			t.Errorf("expected clean non-TTY progress without CR/ANSI, got %q", out)
+		}
+		for _, want := range []string{
+			"Downloading Node.js v20.18.0",
+			"Verifying SHA-256...",
+			"Extracting Node.js v20.18.0...",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("expected EnsureActive progress output to contain %q, got:\n%s", want, out)
+			}
+		}
+
+		progressBuf.Reset()
+		if _, err := mgr.EnsureActive(context.Background(), workDir, &noticeBuf); err != nil {
+			t.Fatalf("EnsureActive() cached error = %v", err)
+		}
+		if progressBuf.Len() != 0 {
+			t.Errorf("expected empty ProgressWriter on cached EnsureActive, got %q", progressBuf.String())
+		}
+	})
 }

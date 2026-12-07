@@ -22,6 +22,20 @@ func DownloadAndInstall(
 	platform Platform,
 	toolchainsDir, tmpDir string,
 ) (string, error) {
+	return DownloadAndInstallWithProgress(ctx, client, mirrorURL, version, platform, toolchainsDir, tmpDir, nil)
+}
+
+// DownloadAndInstallWithProgress downloads, verifies, extracts, and atomically
+// installs a Node.js toolchain into toolchainsDir, reporting download progress
+// and verification/extraction stages to progress when non-nil.
+func DownloadAndInstallWithProgress(
+	ctx context.Context,
+	client *http.Client,
+	mirrorURL, version string,
+	platform Platform,
+	toolchainsDir, tmpDir string,
+	progress ProgressReporter,
+) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -94,14 +108,20 @@ func DownloadAndInstall(
 
 	archiveURL := fmt.Sprintf("%s/v%s/%s", mirror, ver, archiveName)
 	archiveFile := filepath.Join(stageDir, archiveName)
-	if err := downloadToFile(ctx, client, archiveURL, archiveFile); err != nil {
+	if err := downloadToFile(ctx, client, archiveURL, archiveFile, "Downloading Node.js v"+ver, progress); err != nil {
 		return "", fmt.Errorf("download %s: %w", archiveName, err)
 	}
 
+	if progress != nil {
+		progress.Stage("Verifying SHA-256...")
+	}
 	if err := VerifyFileSHA256(archiveFile, expectedHash); err != nil {
 		return "", fmt.Errorf("verify %s: %w", archiveName, err)
 	}
 
+	if progress != nil {
+		progress.Stage("Extracting Node.js v" + ver + "...")
+	}
 	extractRoot := filepath.Join(stageDir, "extract")
 	switch archiveExt {
 	case ".tar.gz":
@@ -172,7 +192,23 @@ func fetchText(ctx context.Context, client *http.Client, url string, maxBytes in
 	return string(data), nil
 }
 
-func downloadToFile(ctx context.Context, client *http.Client, url, destPath string) error {
+type progressReader struct {
+	r          io.Reader
+	downloaded int64
+	total      int64
+	progress   ProgressReporter
+}
+
+func (p *progressReader) Read(buf []byte) (int, error) {
+	n, err := p.r.Read(buf)
+	if n > 0 {
+		p.downloaded += int64(n)
+		p.progress.UpdateDownload(p.downloaded, p.total)
+	}
+	return n, err
+}
+
+func downloadToFile(ctx context.Context, client *http.Client, url, destPath, label string, progress ProgressReporter) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return fmt.Errorf("create request for %s: %w", url, err)
@@ -193,13 +229,32 @@ func downloadToFile(ctx context.Context, client *http.Client, url, destPath stri
 		return fmt.Errorf("create file %s: %w", destPath, err)
 	}
 
-	_, copyErr := io.Copy(f, resp.Body)
+	var reader io.Reader = resp.Body
+	if progress != nil {
+		progress.StartDownload(label, resp.ContentLength)
+		reader = &progressReader{
+			r:        resp.Body,
+			total:    resp.ContentLength,
+			progress: progress,
+		}
+	}
+
+	written, copyErr := io.Copy(f, reader)
 	closeErr := f.Close()
 	if copyErr != nil {
+		if progress != nil {
+			progress.AbortDownload()
+		}
 		return fmt.Errorf("write %s: %w", destPath, copyErr)
 	}
 	if closeErr != nil {
+		if progress != nil {
+			progress.AbortDownload()
+		}
 		return fmt.Errorf("close %s: %w", destPath, closeErr)
+	}
+	if progress != nil {
+		progress.FinishDownload(written, resp.ContentLength)
 	}
 	return nil
 }
