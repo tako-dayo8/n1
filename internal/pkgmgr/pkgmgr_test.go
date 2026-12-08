@@ -92,7 +92,8 @@ func newMockNPMRegistry(t *testing.T, pkgs map[string]mockPkgEntry) *mockNPMRegi
 		}
 	}
 
-	r.server = httptest.NewServer(http.HandlerFunc(r.handleHTTP))
+	r.server = httptest.NewUnstartedServer(http.HandlerFunc(r.handleHTTP))
+	r.server.Start()
 	t.Cleanup(r.server.Close)
 	return r
 }

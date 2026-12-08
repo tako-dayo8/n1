@@ -149,12 +149,15 @@ func DefaultPackageName(dir string) string {
 		return defaultPackageName
 	}
 
-	absDir, err := normalizeDir(dir)
-	if err != nil {
-		return defaultPackageName
+	cleaned := filepath.Clean(dir)
+	base := filepath.Base(cleaned)
+	if base == "." || base == ".." {
+		absDir, err := normalizeDir(dir)
+		if err != nil {
+			return defaultPackageName
+		}
+		base = filepath.Base(absDir)
 	}
-
-	base := filepath.Base(absDir)
 	var b strings.Builder
 	b.Grow(len(base))
 	prevDash := false

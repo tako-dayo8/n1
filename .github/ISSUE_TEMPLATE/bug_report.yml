@@ -1,0 +1,80 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in n1 / バグや意図しない挙動を報告する
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Both **English and Japanese** are welcome.
+        Please do **not** report security vulnerabilities here — use [Private Vulnerability Reporting](https://github.com/tako-dayo8/n1/security/advisories/new) instead.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description / 概要
+      description: Briefly describe what went wrong.
+      placeholder: What happened?
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce / 再現手順
+      description: Exact commands and files (e.g., package.json, .node-version) needed to reproduce the issue.
+      placeholder: |
+        1. Run `n1 ...`
+        2. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior / 期待される動作と実際の動作
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: n1 Version / n1 バージョン
+      description: Output of `n1 --version` (or commit hash if built from source).
+      placeholder: n1 version 0.1.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: OS & Architecture / 環境
+      options:
+        - Linux (amd64 / x86_64)
+        - Linux (arm64 / aarch64)
+        - Windows WSL2
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / amd64)
+        - Windows (amd64 / x86_64)
+        - Windows (arm64)
+        - Other (specify in Additional Context)
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Command Output / Logs / 出力・ログ
+      description: Paste any relevant stdout/stderr output (please redact secrets or tokens).
+      render: shell
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context / 補足情報
+      description: Shell (bash/zsh/fish/PowerShell), relevant environment variables (N1_HOME, N1_REGISTRY, HTTP_PROXY), etc.
+    validations:
+      required: false
