@@ -13,7 +13,15 @@
   - 再開ポイント: <中断時に次に行うべき具体的な1手>
 -->
 
-- （現在なし）
+- [ ] **Phase 2 機能実装（自己アップデート・グローバルパッケージ管理・Node.js アンインストール）**（フェーズ: 事前設計完了・実装着手待ち / ブランチ: `feat/phase2`）
+  - [x] 要件すり合わせ完了（`n1 upgrade`・`uv tool` 型隔離グローバルパッケージ・`n1 node uninstall` アクティブ/デフォルト保護＋`--force`）
+  - [x] Phase 2 設計仕様書（`.agent/docs/SPEC_PHASE2.md`）策定＆`.agent/` ドキュメント同期
+  - [x] 機能開発用ブランチ `feat/phase2` 作成・設計ドキュメントコミット完了
+  - [ ] Wave 0/1: 基盤拡張（`internal/config`）＋ 3 機能並列実装（`internal/selfupdate`, `internal/globalpkg`, `internal/toolchain`）＋ 1対1 レビュー
+  - [ ] Wave 2: CLI 統合（`internal/cli`: `upgrade`, `add -g`, `remove -g`, `list -g`, `node uninstall`）＋ レビュー
+  - [ ] Wave 3: 独立テスト作成・実行（各パッケージ＋CLI 結合テスト）
+  - [ ] 統合ゲート（`go vet` / `go test -count=1 -cover ./...` / 6 ターゲットクロスビルド / Docker 疎通）＋ README / CONTRIBUTING 同期 → `main` 向け PR 作成
+  - 再開ポイント: `feat/phase2` ブランチ上で `.agent/docs/SPEC_PHASE2.md` に従い Wave 0 (`internal/config`) → Wave 1（各隔離 worktree は `feat/phase2` 起点で作成し `feat/phase2` へ統合）へ着手する
 
 ## 未着手 (Todo)
 
