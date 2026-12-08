@@ -1,0 +1,27 @@
+# Compiled binaries
+/n1
+/n1.exe
+/dist/
+
+# Go test and profiling outputs
+*.test
+*.out
+coverage.*
+*.prof
+
+# Local JavaScript/Node.js test scratch
+node_modules/
+
+# Environment variables & local secrets
+.env
+.env.local
+.env.*.local
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/

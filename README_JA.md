@@ -256,6 +256,14 @@ Phase 1 (MVP) ではコア体験をシンプルかつ堅牢に保つため、以
 
 ---
 
+## コントリビューション・セキュリティ
+
+- **コントリビューション**: バグ報告、機能提案、ドキュメント改善、Pull Request を歓迎します（日本語・英語どちらでも可）。開発環境構築、ブランチ／PR フロー、コミット規約、AI 支援コントリビューションの方針は [CONTRIBUTING_JA.md](./CONTRIBUTING_JA.md)（[English](./CONTRIBUTING.md)）を参照してください。
+- **行動規範**: 本プロジェクトへの参加にあたっては [行動規範 (CODE_OF_CONDUCT.md)](./CODE_OF_CONDUCT.md) に準拠してください。
+- **セキュリティ**: 脆弱性は公開 Issue には記載せず、[SECURITY.md](./SECURITY.md) に従って GitHub Security Advisories から非公開でご報告ください。
+
+---
+
 ## ライセンス
 
 このプロジェクトは [Mozilla Public License 2.0](./LICENSE)（MPL-2.0）の下で公開されています。

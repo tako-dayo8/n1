@@ -256,6 +256,14 @@ To keep Phase 1 focused and reliable, the following are intentionally out of sco
 
 ---
 
+## Contributing & Security
+
+- **Contributing**: Bug reports, feature requests, documentation updates, and Pull Requests are welcome (in English or Japanese). See [CONTRIBUTING.md](./CONTRIBUTING.md) ([日本語](./CONTRIBUTING_JA.md)) for development setup, branch/PR workflow, commit conventions, and AI-assisted contribution guidelines.
+- **Code of Conduct**: Participation in this project is governed by the [Code of Conduct](./CODE_OF_CONDUCT.md).
+- **Security**: Please do not report security vulnerabilities in public issues. Follow [SECURITY.md](./SECURITY.md) to report privately via GitHub Security Advisories.
+
+---
+
 ## License
 
 This project is licensed under the [Mozilla Public License 2.0](./LICENSE) (MPL-2.0).
