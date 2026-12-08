@@ -66,7 +66,8 @@ func newMgrMockMirror(t *testing.T, platform toolchain.Platform, initial []mgrMo
 		m.addReleaseLocked(rel)
 	}
 
-	m.server = httptest.NewServer(http.HandlerFunc(m.handleHTTP))
+	m.server = httptest.NewUnstartedServer(http.HandlerFunc(m.handleHTTP))
+	m.server.Start()
 	t.Cleanup(m.server.Close)
 	return m
 }

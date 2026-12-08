@@ -77,7 +77,8 @@ func newMockNodeMirror(t *testing.T, releases []mockNodeRelease, extraBins map[s
 		m.shasums[clean] = fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), archiveName)
 	}
 
-	m.server = httptest.NewServer(http.HandlerFunc(m.handleHTTP))
+	m.server = httptest.NewUnstartedServer(http.HandlerFunc(m.handleHTTP))
+	m.server.Start()
 	t.Cleanup(m.server.Close)
 	return m
 }
@@ -290,7 +291,8 @@ func newMockNPMRegistry(t *testing.T, pkgs map[string]mockPkgEntry) *mockNPMRegi
 		}
 	}
 
-	r.server = httptest.NewServer(http.HandlerFunc(r.handleHTTP))
+	r.server = httptest.NewUnstartedServer(http.HandlerFunc(r.handleHTTP))
+	r.server.Start()
 	t.Cleanup(r.server.Close)
 	return r
 }
