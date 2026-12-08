@@ -17,7 +17,6 @@
 
 ## 未着手 (Todo)
 
-- [ ] Step 4: パッケージ管理コア（Registry / Resolver / TOML `n1.lock` / Store / `HoistedLinker` / `.bin` 生成 / `n1 add`, `install`, `remove`）
 - [ ] Step 5: Task Runner & `n1x`（`n1 run`, `n1x` / `n1 x`）および全体 E2E テスト・クロスコンパイル検証
 
 ## 完了 (Done)
@@ -34,3 +33,4 @@
 - [x] Step 3: 透過シム基盤（`n1 setup` での `node` / `n1x` シム生成、`argv[0]` ディスパッチ、Unix `syscall.Exec` / Windows 子プロセス実行、独立テスト・Docker 実 Node 透過切替確認）の実装 (2026-12-07)
 - [x] UX・品質改善: `index.json` プレリリース調査とデフォルト除外、Node.js ダウンロード進捗バー（TTY/非TTY `stderr` 出力）、`n1 node install <version...>` 複数バージョン指定対応 (2026-12-08)
 - [x] エージェントワークフロー改善: 作業着手前の `.agent/TASKS.md` 進行中登録＆チェックポイント更新ルール（中断・再開対策）を整備 (2026-12-08)
+- [x] Step 4: パッケージ管理コア（`lockfile` / `registry` / `store` / `linker` / `resolver` / `pkgmgr` / `n1 add`, `install`, `remove`）の実装・独立テスト・統合ゲート・Docker 実 npm レジストリ疎通完了 (2026-12-08)

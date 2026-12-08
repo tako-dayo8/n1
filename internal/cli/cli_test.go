@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,12 +19,16 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/tako-dayo8/n1/internal/cli"
 	"github.com/tako-dayo8/n1/internal/config"
+	"github.com/tako-dayo8/n1/internal/lockfile"
+	"github.com/tako-dayo8/n1/internal/pkgmgr"
 	"github.com/tako-dayo8/n1/internal/project"
+	"github.com/tako-dayo8/n1/internal/registry"
 	"github.com/tako-dayo8/n1/internal/toolchain"
 )
 
@@ -775,15 +781,6 @@ func TestStubCommands(t *testing.T) {
 		name string
 		args []string
 	}{
-		{name: "add pkg", args: []string{"add", "lodash"}},
-		{name: "add -D pkg", args: []string{"add", "-D", "typescript"}},
-		{name: "add --save-dev scoped pkg", args: []string{"add", "--save-dev", "@types/node"}},
-		{name: "install", args: []string{"install"}},
-		{name: "i alias", args: []string{"i"}},
-		{name: "i --frozen-lockfile", args: []string{"i", "--frozen-lockfile"}},
-		{name: "install --frozen-lockfile", args: []string{"install", "--frozen-lockfile"}},
-		{name: "remove pkg", args: []string{"remove", "lodash"}},
-		{name: "rm alias", args: []string{"rm", "lodash"}},
 		{name: "run no args", args: []string{"run"}},
 		{name: "run script with flag", args: []string{"run", "build", "--watch"}},
 		{name: "run script with double dash", args: []string{"run", "build", "--", "--watch"}},
@@ -1693,13 +1690,19 @@ func buildN1Binary(t *testing.T) string {
 }
 
 func isolatedEnv(n1Home, home, shell, nodeMirror string) []string {
+	return isolatedEnvWithRegistry(n1Home, home, shell, nodeMirror, "http://127.0.0.1:1")
+}
+
+func isolatedEnvWithRegistry(n1Home, home, shell, nodeMirror, registryURL string) []string {
 	n1Prefix := config.EnvHome + "="
 	mirrorPrefix := config.EnvNodeMirror + "="
+	registryPrefix := config.EnvRegistry + "="
 	base := os.Environ()
-	env := make([]string, 0, len(base)+4)
+	env := make([]string, 0, len(base)+5)
 	for _, kv := range base {
 		if strings.HasPrefix(kv, n1Prefix) ||
 			strings.HasPrefix(kv, mirrorPrefix) ||
+			strings.HasPrefix(kv, registryPrefix) ||
 			strings.HasPrefix(kv, "HOME=") ||
 			strings.HasPrefix(kv, "SHELL=") {
 			continue
@@ -1714,6 +1717,9 @@ func isolatedEnv(n1Home, home, shell, nodeMirror string) []string {
 	if nodeMirror != "" {
 		env = append(env, mirrorPrefix+nodeMirror)
 	}
+	if registryURL != "" {
+		env = append(env, registryPrefix+registryURL)
+	}
 	return env
 }
 
@@ -1724,11 +1730,21 @@ func runBinary(t *testing.T, binPath, workDir, n1Home, home, shell string, args 
 
 func runBinaryWithMirror(t *testing.T, binPath, workDir, n1Home, home, shell, nodeMirror string, args ...string) (string, string, int) {
 	t.Helper()
+	return runBinaryWithEndpoints(t, binPath, workDir, n1Home, home, shell, nodeMirror, "http://127.0.0.1:1", args...)
+}
+
+func runBinaryWithRegistry(t *testing.T, binPath, workDir, n1Home, home, shell, registryURL string, args ...string) (string, string, int) {
+	t.Helper()
+	return runBinaryWithEndpoints(t, binPath, workDir, n1Home, home, shell, "http://127.0.0.1:1", registryURL, args...)
+}
+
+func runBinaryWithEndpoints(t *testing.T, binPath, workDir, n1Home, home, shell, nodeMirror, registryURL string, args ...string) (string, string, int) {
+	t.Helper()
 	cmd := exec.Command(binPath, args...)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
-	cmd.Env = isolatedEnv(n1Home, home, shell, nodeMirror)
+	cmd.Env = isolatedEnvWithRegistry(n1Home, home, shell, nodeMirror, registryURL)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -2172,10 +2188,6 @@ func TestBinaryE2E(t *testing.T) {
 
 	t.Run("stub command exits non-zero with error message on stderr", func(t *testing.T) {
 		stubCases := [][]string{
-			{"add", "-D", "typescript"},
-			{"install"},
-			{"i", "--frozen-lockfile"},
-			{"rm", "lodash"},
 			{"run", "build", "--watch"},
 			{"x", "cowsay", "hello"},
 		}
@@ -2465,5 +2477,677 @@ func TestShimBinaryE2E(t *testing.T) {
 		if !strings.Contains(xErr, "Step 5") {
 			t.Errorf("n1x %v: expected stderr to mention 'Step 5', got %q", args, xErr)
 		}
+	}
+}
+
+type cliMockPkgVersion struct {
+	Version      string
+	Dependencies map[string]string
+	Bin          any
+	Files        map[string]string
+}
+
+type cliMockPkgEntry struct {
+	DistTags map[string]string
+	Versions map[string]cliMockPkgVersion
+}
+
+type cliMockTarball struct {
+	bytes     []byte
+	integrity string
+}
+
+type cliMockNPMRegistry struct {
+	server   *httptest.Server
+	mu       sync.RWMutex
+	packages map[string]cliMockPkgEntry
+	tarballs map[string]cliMockTarball
+
+	metaHits    atomic.Int64
+	tarballHits atomic.Int64
+}
+
+func newCLIMockNPMRegistry(t *testing.T, pkgs map[string]cliMockPkgEntry) *cliMockNPMRegistry {
+	t.Helper()
+
+	r := &cliMockNPMRegistry{
+		packages: make(map[string]cliMockPkgEntry, len(pkgs)),
+		tarballs: make(map[string]cliMockTarball),
+	}
+
+	for name, entry := range pkgs {
+		r.packages[name] = entry
+		for ver, spec := range entry.Versions {
+			v := spec.Version
+			if v == "" {
+				v = ver
+			}
+			tgz := buildCLIPkgTarball(t, name, v, spec.Files)
+			sum := sha512.Sum512(tgz)
+			r.tarballs[name+"@"+v] = cliMockTarball{
+				bytes:     tgz,
+				integrity: "sha512-" + base64.StdEncoding.EncodeToString(sum[:]),
+			}
+		}
+	}
+
+	r.server = httptest.NewServer(http.HandlerFunc(r.handleHTTP))
+	t.Cleanup(r.server.Close)
+	return r
+}
+
+func (r *cliMockNPMRegistry) resetCounts() {
+	r.metaHits.Store(0)
+	r.tarballHits.Store(0)
+}
+
+func (r *cliMockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
+	if strings.HasPrefix(req.URL.Path, "/tarballs/") {
+		r.tarballHits.Add(1)
+		trimmed := strings.TrimPrefix(req.URL.Path, "/tarballs/")
+		idx := strings.LastIndex(trimmed, "/")
+		if idx <= 0 {
+			http.NotFound(w, req)
+			return
+		}
+		encodedName := trimmed[:idx]
+		fileName := trimmed[idx+1:]
+		if !strings.HasSuffix(fileName, ".tgz") {
+			http.NotFound(w, req)
+			return
+		}
+		pkgName := config.DecodePackageName(encodedName)
+		ver := strings.TrimSuffix(fileName, ".tgz")
+
+		r.mu.RLock()
+		tb, ok := r.tarballs[pkgName+"@"+ver]
+		r.mu.RUnlock()
+		if !ok {
+			http.NotFound(w, req)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(tb.bytes)
+		return
+	}
+
+	r.metaHits.Add(1)
+	if gotAccept := req.Header.Get("Accept"); gotAccept != registry.AbbreviatedAcceptHeader {
+		http.Error(w, fmt.Sprintf("unexpected Accept header %q", gotAccept), http.StatusBadRequest)
+		return
+	}
+
+	pkgName := strings.TrimPrefix(req.URL.Path, "/")
+	r.mu.RLock()
+	entry, ok := r.packages[pkgName]
+	r.mu.RUnlock()
+	if !ok {
+		http.NotFound(w, req)
+		return
+	}
+
+	type rawDist struct {
+		Tarball   string `json:"tarball"`
+		Integrity string `json:"integrity"`
+	}
+	type rawVersion struct {
+		Name         string            `json:"name"`
+		Version      string            `json:"version"`
+		Dependencies map[string]string `json:"dependencies,omitempty"`
+		Bin          any               `json:"bin,omitempty"`
+		Dist         rawDist           `json:"dist"`
+	}
+	type rawMeta struct {
+		Name     string                `json:"name"`
+		DistTags map[string]string     `json:"dist-tags,omitempty"`
+		Versions map[string]rawVersion `json:"versions"`
+	}
+
+	meta := rawMeta{
+		Name:     pkgName,
+		DistTags: entry.DistTags,
+		Versions: make(map[string]rawVersion, len(entry.Versions)),
+	}
+	for ver, spec := range entry.Versions {
+		v := spec.Version
+		if v == "" {
+			v = ver
+		}
+		tb := r.tarballs[pkgName+"@"+v]
+		tarballURL := fmt.Sprintf("%s/tarballs/%s/%s.tgz", r.server.URL, config.EncodePackageName(pkgName), v)
+		meta.Versions[v] = rawVersion{
+			Name:         pkgName,
+			Version:      v,
+			Dependencies: spec.Dependencies,
+			Bin:          spec.Bin,
+			Dist: rawDist{
+				Tarball:   tarballURL,
+				Integrity: tb.integrity,
+			},
+		}
+	}
+
+	payload, err := json.Marshal(meta)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("ETag", fmt.Sprintf(`"cli-%s"`, config.EncodePackageName(pkgName)))
+	_, _ = w.Write(payload)
+}
+
+func buildCLIPkgTarball(t *testing.T, pkgName, version string, files map[string]string) []byte {
+	t.Helper()
+
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+
+	allFiles := make(map[string]string, len(files)+2)
+	for k, v := range files {
+		allFiles[k] = v
+	}
+	if _, hasPkg := allFiles["package.json"]; !hasPkg {
+		pkgJSON, err := json.Marshal(map[string]any{
+			"name":    pkgName,
+			"version": version,
+		})
+		if err != nil {
+			t.Fatalf("marshal tarball package.json: %v", err)
+		}
+		allFiles["package.json"] = string(pkgJSON) + "\n"
+	}
+	if _, hasIndex := allFiles["index.js"]; !hasIndex {
+		allFiles["index.js"] = fmt.Sprintf("module.exports = { name: %q, version: %q };\n", pkgName, version)
+	}
+
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "package/",
+		Typeflag: tar.TypeDir,
+		Mode:     0o755,
+	}); err != nil {
+		t.Fatalf("write package/ dir header: %v", err)
+	}
+
+	for relPath, content := range allFiles {
+		data := []byte(content)
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     "package/" + strings.TrimPrefix(relPath, "/"),
+			Typeflag: tar.TypeReg,
+			Mode:     0o644,
+			Size:     int64(len(data)),
+		}); err != nil {
+			t.Fatalf("write tar header %q: %v", relPath, err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			t.Fatalf("write tar body %q: %v", relPath, err)
+		}
+	}
+
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar writer: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("close gzip writer: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func isolatePkgCLIEnv(t *testing.T, registryURL string) string {
+	t.Helper()
+	n1Home := filepath.Join(t.TempDir(), "n1-home")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SHELL", "/bin/bash")
+	t.Setenv(config.EnvHome, n1Home)
+	t.Setenv(config.EnvRegistry, registryURL)
+	t.Setenv(config.EnvNodeMirror, "http://127.0.0.1:1")
+	return n1Home
+}
+
+func standardCLIMockPackages() map[string]cliMockPkgEntry {
+	return map[string]cliMockPkgEntry{
+		"my-cli": {
+			DistTags: map[string]string{"latest": "1.2.0"},
+			Versions: map[string]cliMockPkgVersion{
+				"1.2.0": {
+					Version:      "1.2.0",
+					Dependencies: map[string]string{"my-helper": "^1.0.0"},
+					Bin:          map[string]string{"my-cli": "bin/my-cli.js"},
+					Files: map[string]string{
+						"bin/my-cli.js": "#!/usr/bin/env node\nconsole.log('my-cli');\n",
+					},
+				},
+			},
+		},
+		"my-helper": {
+			DistTags: map[string]string{"latest": "1.0.5"},
+			Versions: map[string]cliMockPkgVersion{
+				"1.0.5": {Version: "1.0.5"},
+			},
+		},
+		"@scope/dev": {
+			DistTags: map[string]string{"latest": "2.1.0"},
+			Versions: map[string]cliMockPkgVersion{
+				"1.4.0": {Version: "1.4.0"},
+				"2.1.0": {Version: "2.1.0"},
+			},
+		},
+	}
+}
+
+func TestAddCommand(t *testing.T) {
+	reg := newCLIMockNPMRegistry(t, standardCLIMockPackages())
+
+	t.Run("n1 add and n1 add -D update package.json, n1.lock, node_modules, and .bin", func(t *testing.T) {
+		isolatePkgCLIEnv(t, reg.server.URL)
+		projDir := t.TempDir()
+		if _, err := project.Init(projDir); err != nil {
+			t.Fatalf("project.Init: %v", err)
+		}
+
+		stdout, _, err := executeCmd(cli.Options{WorkDir: projDir}, "add", "my-cli")
+		if err != nil {
+			t.Fatalf("n1 add my-cli failed: %v", err)
+		}
+		if !strings.Contains(stdout, "my-cli@^1.2.0") {
+			t.Errorf("expected stdout to mention my-cli@^1.2.0; got:\n%s", stdout)
+		}
+
+		stdoutDev, _, err := executeCmd(cli.Options{WorkDir: projDir}, "add", "-D", "@scope/dev@^1.0.0")
+		if err != nil {
+			t.Fatalf("n1 add -D @scope/dev@^1.0.0 failed: %v", err)
+		}
+		if !strings.Contains(stdoutDev, "@scope/dev@^1.0.0") {
+			t.Errorf("expected stdout to mention @scope/dev@^1.0.0; got:\n%s", stdoutDev)
+		}
+
+		pkg, err := project.ReadPackageJSON(projDir)
+		if err != nil {
+			t.Fatalf("ReadPackageJSON: %v", err)
+		}
+		if pkg.Dependencies["my-cli"] != "^1.2.0" {
+			t.Errorf("dependencies[my-cli] = %q, want ^1.2.0", pkg.Dependencies["my-cli"])
+		}
+		if pkg.DevDependencies["@scope/dev"] != "^1.0.0" {
+			t.Errorf("devDependencies[@scope/dev] = %q, want ^1.0.0", pkg.DevDependencies["@scope/dev"])
+		}
+
+		lf, err := lockfile.Read(projDir)
+		if err != nil {
+			t.Fatalf("lockfile.Read: %v", err)
+		}
+		if !lf.MatchesManifest(pkg) {
+			t.Error("expected n1.lock to match package.json")
+		}
+		if lf.Root.Resolved["@scope/dev"] != "1.4.0" {
+			t.Errorf("lockfile resolved @scope/dev = %q, want 1.4.0", lf.Root.Resolved["@scope/dev"])
+		}
+
+		assertDirExists(t, filepath.Join(projDir, "node_modules", "my-cli"))
+		assertDirExists(t, filepath.Join(projDir, "node_modules", "my-helper"))
+		assertDirExists(t, filepath.Join(projDir, "node_modules", "@scope", "dev"))
+		if runtime.GOOS != "windows" {
+			binPath := filepath.Join(projDir, "node_modules", ".bin", "my-cli")
+			info, err := os.Lstat(binPath)
+			if err != nil {
+				t.Fatalf("lstat %s: %v", binPath, err)
+			}
+			if info.Mode()&os.ModeSymlink == 0 {
+				t.Errorf("expected %s to be a symlink, got mode %v", binPath, info.Mode())
+			}
+		}
+	})
+
+	t.Run("n1 add requires at least one argument and preserves package.json on 404", func(t *testing.T) {
+		isolatePkgCLIEnv(t, reg.server.URL)
+		projDir := t.TempDir()
+		if _, err := project.Init(projDir); err != nil {
+			t.Fatalf("project.Init: %v", err)
+		}
+
+		if _, _, err := executeCmd(cli.Options{WorkDir: projDir}, "add"); err == nil {
+			t.Fatal("expected n1 add with no args to fail, got nil")
+		}
+
+		pkgPath := filepath.Join(projDir, project.PackageJSONFile)
+		before, err := os.ReadFile(pkgPath)
+		if err != nil {
+			t.Fatalf("read package.json: %v", err)
+		}
+
+		_, _, err = executeCmd(cli.Options{WorkDir: projDir}, "add", "missing-pkg")
+		if err == nil {
+			t.Fatal("expected n1 add missing-pkg to fail, got nil")
+		}
+		if !errors.Is(err, registry.ErrPackageNotFound) {
+			t.Errorf("expected error wrapping registry.ErrPackageNotFound, got: %v", err)
+		}
+
+		after, err := os.ReadFile(pkgPath)
+		if err != nil {
+			t.Fatalf("read package.json after failed add: %v", err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Error("package.json was modified on failed n1 add")
+		}
+	})
+}
+
+func TestInstallCommand(t *testing.T) {
+	reg := newCLIMockNPMRegistry(t, standardCLIMockPackages())
+
+	t.Run("n1 install, n1 i lockfile fast path, and --frozen-lockfile enforcement", func(t *testing.T) {
+		isolatePkgCLIEnv(t, reg.server.URL)
+		projDir := t.TempDir()
+		if err := project.WritePackageJSON(projDir, &project.PackageJSON{
+			Name:            "cli-install-test",
+			Version:         "1.0.0",
+			Dependencies:    map[string]string{"my-cli": "^1.2.0"},
+			DevDependencies: map[string]string{"@scope/dev": "^2.0.0"},
+		}); err != nil {
+			t.Fatalf("WritePackageJSON: %v", err)
+		}
+
+		// Missing lockfile + --frozen-lockfile fails with ErrFrozenLockfile.
+		_, _, err := executeCmd(cli.Options{WorkDir: projDir}, "install", "--frozen-lockfile")
+		if err == nil {
+			t.Fatal("expected n1 install --frozen-lockfile without n1.lock to fail")
+		}
+		if !errors.Is(err, pkgmgr.ErrFrozenLockfile) {
+			t.Errorf("expected error wrapping pkgmgr.ErrFrozenLockfile, got: %v", err)
+		}
+
+		// Fresh install creates n1.lock and node_modules.
+		reg.resetCounts()
+		stdout, _, err := executeCmd(cli.Options{WorkDir: projDir}, "install")
+		if err != nil {
+			t.Fatalf("n1 install failed: %v", err)
+		}
+		if !strings.Contains(stdout, "Installed 3 packages") {
+			t.Errorf("expected stdout to contain 'Installed 3 packages'; got:\n%s", stdout)
+		}
+		if reg.metaHits.Load() == 0 {
+			t.Error("expected metadata HTTP hits on fresh install")
+		}
+
+		// Delete node_modules and run `n1 i --frozen-lockfile` -> uses lockfile fast path (0 metadata requests).
+		if err := os.RemoveAll(filepath.Join(projDir, "node_modules")); err != nil {
+			t.Fatalf("remove node_modules: %v", err)
+		}
+		reg.resetCounts()
+		stdoutFast, _, err := executeCmd(cli.Options{WorkDir: projDir}, "i", "--frozen-lockfile")
+		if err != nil {
+			t.Fatalf("n1 i --frozen-lockfile failed: %v", err)
+		}
+		if !strings.Contains(stdoutFast, "(from n1.lock)") {
+			t.Errorf("expected stdout to mention '(from n1.lock)'; got:\n%s", stdoutFast)
+		}
+		if hits := reg.metaHits.Load(); hits != 0 {
+			t.Errorf("expected 0 metadata HTTP hits on n1 i --frozen-lockfile, got %d", hits)
+		}
+		assertDirExists(t, filepath.Join(projDir, "node_modules", "my-cli"))
+		assertDirExists(t, filepath.Join(projDir, "node_modules", "my-helper"))
+		assertDirExists(t, filepath.Join(projDir, "node_modules", "@scope", "dev"))
+
+		// Mutate package.json -> n1 i --frozen-lockfile fails with ErrFrozenLockfile.
+		if err := project.WritePackageJSON(projDir, &project.PackageJSON{
+			Name:         "cli-install-test",
+			Version:      "1.0.0",
+			Dependencies: map[string]string{"my-cli": "^1.2.0"},
+		}); err != nil {
+			t.Fatalf("WritePackageJSON out-of-sync: %v", err)
+		}
+		_, _, err = executeCmd(cli.Options{WorkDir: projDir}, "i", "--frozen-lockfile")
+		if err == nil {
+			t.Fatal("expected n1 i --frozen-lockfile to fail on out-of-sync package.json")
+		}
+		if !errors.Is(err, pkgmgr.ErrFrozenLockfile) {
+			t.Errorf("expected error wrapping pkgmgr.ErrFrozenLockfile, got: %v", err)
+		}
+
+		// Unexpected positional argument rejected.
+		if _, _, err := executeCmd(cli.Options{WorkDir: projDir}, "install", "my-cli"); err == nil {
+			t.Fatal("expected n1 install with positional arg to fail")
+		}
+	})
+}
+
+func TestRemoveCommand(t *testing.T) {
+	reg := newCLIMockNPMRegistry(t, standardCLIMockPackages())
+
+	t.Run("n1 remove and n1 rm prune orphans and remove node_modules when empty", func(t *testing.T) {
+		isolatePkgCLIEnv(t, reg.server.URL)
+		projDir := t.TempDir()
+		if _, err := project.Init(projDir); err != nil {
+			t.Fatalf("project.Init: %v", err)
+		}
+
+		if _, _, err := executeCmd(cli.Options{WorkDir: projDir}, "add", "my-cli"); err != nil {
+			t.Fatalf("n1 add my-cli: %v", err)
+		}
+		if _, _, err := executeCmd(cli.Options{WorkDir: projDir}, "add", "-D", "@scope/dev"); err != nil {
+			t.Fatalf("n1 add -D @scope/dev: %v", err)
+		}
+
+		// Nonexistent package fails with ErrPackageNotInManifest.
+		_, _, err := executeCmd(cli.Options{WorkDir: projDir}, "rm", "nonexistent")
+		if err == nil {
+			t.Fatal("expected n1 rm nonexistent to fail, got nil")
+		}
+		if !errors.Is(err, pkgmgr.ErrPackageNotInManifest) {
+			t.Errorf("expected error wrapping pkgmgr.ErrPackageNotInManifest, got: %v", err)
+		}
+
+		// Remove my-cli via `rm` alias -> prunes my-cli and orphaned my-helper, keeps @scope/dev.
+		stdout, _, err := executeCmd(cli.Options{WorkDir: projDir}, "rm", "my-cli")
+		if err != nil {
+			t.Fatalf("n1 rm my-cli failed: %v", err)
+		}
+		if !strings.Contains(stdout, "Removed my-cli") {
+			t.Errorf("expected stdout to mention 'Removed my-cli'; got:\n%s", stdout)
+		}
+
+		if _, err := os.Lstat(filepath.Join(projDir, "node_modules", "my-cli")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected node_modules/my-cli to be removed, lstat err: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(projDir, "node_modules", "my-helper")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected orphaned node_modules/my-helper to be pruned, lstat err: %v", err)
+		}
+		assertDirExists(t, filepath.Join(projDir, "node_modules", "@scope", "dev"))
+
+		// Remove last package via `remove` -> node_modules removed completely.
+		stdout2, _, err := executeCmd(cli.Options{WorkDir: projDir}, "remove", "@scope/dev")
+		if err != nil {
+			t.Fatalf("n1 remove @scope/dev failed: %v", err)
+		}
+		if !strings.Contains(stdout2, "0 packages remaining") {
+			t.Errorf("expected stdout to mention '0 packages remaining'; got:\n%s", stdout2)
+		}
+		if _, err := os.Lstat(filepath.Join(projDir, "node_modules")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected node_modules to be removed when 0 deps remain, lstat err: %v", err)
+		}
+
+		// Rejects 0 args.
+		if _, _, err := executeCmd(cli.Options{WorkDir: projDir}, "remove"); err == nil {
+			t.Fatal("expected n1 remove with no args to fail")
+		}
+	})
+}
+
+func TestPkgBinaryE2E(t *testing.T) {
+	binPath := buildN1Binary(t)
+	reg := newCLIMockNPMRegistry(t, standardCLIMockPackages())
+
+	n1Home := filepath.Join(t.TempDir(), "pkg-e2e-n1-home")
+	isoHome := t.TempDir()
+	const bashShell = "/bin/bash"
+	projDir := filepath.Join(t.TempDir(), "pkg-e2e-app")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatalf("mkdir projDir: %v", err)
+	}
+
+	// 1. n1 init -y
+	initOut, initErr, initCode := runBinaryWithRegistry(t, binPath, projDir, n1Home, isoHome, bashShell, reg.server.URL, "init", "-y")
+	if initCode != 0 {
+		t.Fatalf("n1 init -y exit code = %d, want 0 (stderr: %q)", initCode, initErr)
+	}
+	if !strings.Contains(initOut, "pkg-e2e-app") {
+		t.Errorf("expected init stdout to mention pkg-e2e-app; got:\n%s", initOut)
+	}
+
+	// 2. n1 add my-cli (with .bin entry and transitive dep my-helper)
+	addOut, addErr, addCode := runBinaryWithRegistry(t, binPath, projDir, n1Home, isoHome, bashShell, reg.server.URL, "add", "my-cli")
+	if addCode != 0 {
+		t.Fatalf("n1 add my-cli exit code = %d, want 0 (stderr: %q)", addCode, addErr)
+	}
+	if !strings.Contains(addOut, "my-cli@^1.2.0") {
+		t.Errorf("expected n1 add my-cli stdout to mention my-cli@^1.2.0; got:\n%s", addOut)
+	}
+
+	// 3. n1 add -D @scope/dev
+	devOut, devErr, devCode := runBinaryWithRegistry(t, binPath, projDir, n1Home, isoHome, bashShell, reg.server.URL, "add", "-D", "@scope/dev")
+	if devCode != 0 {
+		t.Fatalf("n1 add -D @scope/dev exit code = %d, want 0 (stderr: %q)", devCode, devErr)
+	}
+	if !strings.Contains(devOut, "@scope/dev@^2.1.0") {
+		t.Errorf("expected n1 add -D @scope/dev stdout to mention @scope/dev@^2.1.0; got:\n%s", devOut)
+	}
+
+	// Verify package.json, valid TOML n1.lock, node_modules/, and node_modules/.bin/my-cli.
+	pkg, err := project.ReadPackageJSON(projDir)
+	if err != nil {
+		t.Fatalf("ReadPackageJSON: %v", err)
+	}
+	if pkg.Dependencies["my-cli"] != "^1.2.0" {
+		t.Errorf("package.json dependencies[my-cli] = %q, want ^1.2.0", pkg.Dependencies["my-cli"])
+	}
+	if pkg.DevDependencies["@scope/dev"] != "^2.1.0" {
+		t.Errorf("package.json devDependencies[@scope/dev] = %q, want ^2.1.0", pkg.DevDependencies["@scope/dev"])
+	}
+
+	lf, err := lockfile.Read(projDir)
+	if err != nil {
+		t.Fatalf("lockfile.Read (valid TOML): %v", err)
+	}
+	if !lf.MatchesManifest(pkg) {
+		t.Error("expected n1.lock to match package.json after adds")
+	}
+	if len(lf.Packages) != 3 {
+		t.Errorf("expected 3 packages in n1.lock (my-cli, my-helper, @scope/dev), got %d", len(lf.Packages))
+	}
+
+	nm := filepath.Join(projDir, "node_modules")
+	assertDirExists(t, filepath.Join(nm, "my-cli"))
+	assertDirExists(t, filepath.Join(nm, "my-helper"))
+	assertDirExists(t, filepath.Join(nm, "@scope", "dev"))
+
+	binEntry := filepath.Join(nm, ".bin", "my-cli")
+	if runtime.GOOS != "windows" {
+		linfo, err := os.Lstat(binEntry)
+		if err != nil {
+			t.Fatalf("lstat %s: %v", binEntry, err)
+		}
+		if linfo.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("expected %s to be a symlink, got mode %v", binEntry, linfo.Mode())
+		}
+		sinfo, err := os.Stat(binEntry)
+		if err != nil {
+			t.Fatalf("stat %s: %v", binEntry, err)
+		}
+		if sinfo.Mode().Perm()&0o111 == 0 {
+			t.Errorf("expected %s target to be executable, mode %v", binEntry, sinfo.Mode().Perm())
+		}
+	}
+
+	// 4. Delete node_modules & run `n1 i --frozen-lockfile` -> zero metadata HTTP requests, rebuilds everything.
+	if err := os.RemoveAll(nm); err != nil {
+		t.Fatalf("remove node_modules: %v", err)
+	}
+	reg.resetCounts()
+	instOut, instErr, instCode := runBinaryWithRegistry(t, binPath, projDir, n1Home, isoHome, bashShell, reg.server.URL, "i", "--frozen-lockfile")
+	if instCode != 0 {
+		t.Fatalf("n1 i --frozen-lockfile exit code = %d, want 0 (stderr: %q)", instCode, instErr)
+	}
+	if !strings.Contains(instOut, "(from n1.lock)") {
+		t.Errorf("expected n1 i --frozen-lockfile stdout to mention '(from n1.lock)'; got:\n%s", instOut)
+	}
+	if hits := reg.metaHits.Load(); hits != 0 {
+		t.Errorf("expected 0 metadata HTTP hits on n1 i --frozen-lockfile, got %d", hits)
+	}
+	assertDirExists(t, filepath.Join(nm, "my-cli"))
+	assertDirExists(t, filepath.Join(nm, "my-helper"))
+	assertDirExists(t, filepath.Join(nm, "@scope", "dev"))
+	if runtime.GOOS != "windows" {
+		if _, err := os.Lstat(binEntry); err != nil {
+			t.Errorf("expected %s to be recreated after frozen install: %v", binEntry, err)
+		}
+	}
+
+	// 5. Run `n1 rm my-cli` and verify orphan cleanup (my-cli, my-helper, and .bin/my-cli gone; @scope/dev preserved).
+	rmOut, rmErr, rmCode := runBinaryWithRegistry(t, binPath, projDir, n1Home, isoHome, bashShell, reg.server.URL, "rm", "my-cli")
+	if rmCode != 0 {
+		t.Fatalf("n1 rm my-cli exit code = %d, want 0 (stderr: %q)", rmCode, rmErr)
+	}
+	if !strings.Contains(rmOut, "Removed my-cli") {
+		t.Errorf("expected n1 rm my-cli stdout to mention 'Removed my-cli'; got:\n%s", rmOut)
+	}
+
+	pkgAfterRm, err := project.ReadPackageJSON(projDir)
+	if err != nil {
+		t.Fatalf("ReadPackageJSON after rm: %v", err)
+	}
+	if len(pkgAfterRm.Dependencies) != 0 {
+		t.Errorf("expected empty dependencies after n1 rm my-cli, got %v", pkgAfterRm.Dependencies)
+	}
+	if pkgAfterRm.DevDependencies["@scope/dev"] != "^2.1.0" {
+		t.Errorf("expected @scope/dev to remain in devDependencies, got %v", pkgAfterRm.DevDependencies)
+	}
+
+	lfAfterRm, err := lockfile.Read(projDir)
+	if err != nil {
+		t.Fatalf("lockfile.Read after rm: %v", err)
+	}
+	if !lfAfterRm.MatchesManifest(pkgAfterRm) {
+		t.Error("expected n1.lock to match package.json after n1 rm my-cli")
+	}
+	pmAfterRm := lfAfterRm.PackageMap()
+	if _, ok := pmAfterRm["my-cli@1.2.0"]; ok {
+		t.Error("expected my-cli@1.2.0 to be removed from n1.lock")
+	}
+	if _, ok := pmAfterRm["my-helper@1.0.5"]; ok {
+		t.Error("expected orphaned my-helper@1.0.5 to be removed from n1.lock")
+	}
+	if _, ok := pmAfterRm["@scope/dev@2.1.0"]; !ok {
+		t.Error("expected @scope/dev@2.1.0 to remain in n1.lock")
+	}
+
+	for _, removedPath := range []string{
+		filepath.Join(nm, "my-cli"),
+		filepath.Join(nm, "my-helper"),
+		binEntry,
+	} {
+		if _, err := os.Lstat(removedPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected %s to be removed after n1 rm my-cli, lstat err: %v", removedPath, err)
+		}
+	}
+	assertDirExists(t, filepath.Join(nm, "@scope", "dev"))
+
+	// 6. Remove remaining devDependency -> node_modules directory itself is removed.
+	_, rmDevErr, rmDevCode := runBinaryWithRegistry(t, binPath, projDir, n1Home, isoHome, bashShell, reg.server.URL, "remove", "@scope/dev")
+	if rmDevCode != 0 {
+		t.Fatalf("n1 remove @scope/dev exit code = %d, want 0 (stderr: %q)", rmDevCode, rmDevErr)
+	}
+	if _, err := os.Lstat(nm); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected node_modules to be removed when 0 packages remain, lstat err: %v", err)
+	}
+
+	// 7. Removing nonexistent package exits non-zero with error message on stderr.
+	_, badRmErr, badRmCode := runBinaryWithRegistry(t, binPath, projDir, n1Home, isoHome, bashShell, reg.server.URL, "rm", "does-not-exist")
+	if badRmCode == 0 {
+		t.Fatal("expected n1 rm does-not-exist to exit non-zero, got 0")
+	}
+	if strings.TrimSpace(badRmErr) == "" {
+		t.Error("expected non-empty stderr on failed n1 rm")
 	}
 }

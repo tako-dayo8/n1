@@ -35,7 +35,7 @@
 
 - **`/tmp` 容量制限**: 本環境の `/tmp` tmpfs はクォータが小さいため、`go build` / `go test` 実行時は `GOTMPDIR` と `TMPDIR` を一時作業ディレクトリへ逃がすと安全。
 - **CGO / `-race`**: 本環境には C コンパイラ（`gcc`/`clang`）が未導入で `CGO_ENABLED=0` のため、ローカルでの `go test -race` は実行不可（通常の `go test -count=1 -cover ./...` で検証し、`-race` は C コンパイラのある CI 環境等で実施する）。
-- **依存モジュール**: `github.com/spf13/cobra v1.10.2`（Step 1）、`github.com/Masterminds/semver/v3 v3.5.0`（Step 2）。
+- **依存モジュール**: `github.com/spf13/cobra v1.10.2`（Step 1）、`github.com/Masterminds/semver/v3 v3.5.0`（Step 2）、`github.com/pelletier/go-toml/v2 v2.4.3`・`golang.org/x/sync v0.25.0`（Step 4）。
 - **バイナリ動作確認用 Docker サンドボックス**: ルートの `Dockerfile`（`golang:1.27-bookworm` → `debian:bookworm-slim` マルチステージ、非 root `tester`、`ca-certificates` + `libatomic1` 入り、バイナリのみ配置）から `docker build -t n1-test . && docker run --rm -it n1-test` で実機を汚さずに試せる（Node.js v26 系は `libatomic.so.1` を必要とするため `libatomic1` を同梱）。
 
 ## 決定事項ログ
@@ -56,3 +56,4 @@
 | 2026-12-08 | `nodejs.org/dist/index.json` のプレリリース（`v27.0.0-alpha.*`）を調査し、`n1 list`（デフォルト）および `ResolveVersion`（`latest`/部分指定）からプレリリースを除外（`--all` / 明示完全指定は対応）。あわせて Node.js ダウンロード時の進捗バー（TTY プログレスバー／非 TTY フェーズログ、`stderr` 出力）を追加 | ユーザーの確認・改善要望に基づく安全性・UX 強化 |
 | 2026-12-08 | `n1 node install <version...>` の複数バージョン一括指定（例: `n1 node install 22 23 24 lts`、解決済み重複除外付き）に対応（未設定時の最新 LTS 自動フォールバックは現行仕様を維持） | ユーザーとの仕様確認・改善要望に基づく拡張 |
 | 2026-12-08 | 作業着手前に `.agent/TASKS.md` の「進行中」へタスク・サブステップ・ブランチ/worktree・再開ポイントを記載し、フェーズの節目ごとに更新する中断・再開ルールを制定 | トークン上限や途中中断が起きても別セッションから安全に再開できるようにするため |
+| 2026-12-08 | Step 4（`internal/{lockfile,registry,store,linker,resolver,pkgmgr}` および `n1 add` / `n1 install` / `n1 remove`）を `/swarm` 4波体制で実装・1対1レビュー・独立テスト・Docker 実 npm 疎通まで完了 | 仕様書 §7 Step 4 の完了条件 (DoD) を充足 |
