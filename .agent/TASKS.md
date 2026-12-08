@@ -35,3 +35,4 @@
 - [x] エージェントワークフロー改善: 作業着手前の `.agent/TASKS.md` 進行中登録＆チェックポイント更新ルール（中断・再開対策）を整備 (2026-12-08)
 - [x] Step 4: パッケージ管理コア（`lockfile` / `registry` / `store` / `linker` / `resolver` / `pkgmgr` / `n1 add`, `install`, `remove`）の実装・独立テスト・統合ゲート・Docker 実 npm レジストリ疎通完了 (2026-12-08)
 - [x] Step 5: Task Runner & `n1x`（`internal/runner`、`n1 run`、`n1 x` / `n1x`、スタブ撤去、全12パッケージ統合ゲート、Docker フル MVP 実環境 E2E 完了 — **Phase 1 MVP 全工程完了**） (2026-12-08)
+- [x] ドキュメント・ライセンス整備: 英語版 `README.md`・日本語版 `README_JA.md`（相互リンク付き）および `LICENSE`（Mozilla Public License 2.0）の作成・レビュー反映・コミット＆プッシュ (2026-12-08)

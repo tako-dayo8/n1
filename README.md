@@ -1,0 +1,215 @@
+# n1
+
+[English](./README.md) | [日本語](./README_JA.md)
+
+An all-in-one, `uv` / `uvx`-inspired CLI that unifies Node.js runtime management (`nvm` / `fnm`) and package management (`npm` / `pnpm`) into a single fast static binary.
+
+---
+
+## Features
+
+- **Single Static Binary, Zero Node.js Prerequisite**: Written in Go and works out of the box without a pre-installed Node.js runtime (supports `amd64` / `arm64` on Linux, WSL2, macOS, and Windows).
+- **Transparent `node` Shim & Auto-Switching**: Walks up from the current directory checking `.node-version`, `.nvmrc`, and `package.json` (`engines.node`) to resolve and auto-install the matching Node.js toolchain. On Unix, uses `syscall.Exec` for zero-overhead process replacement.
+- **Fast Package Management**: Uses npm Abbreviated Metadata with ETag caching, concurrent tarball downloads, and hardlinking from a global content store (`~/.n1/cache/store`).
+- **Deterministic TOML Lockfile (`n1.lock`)**: Stores a layout-independent logical dependency graph in human-readable, diff-friendly TOML (with `--frozen-lockfile` support).
+- **Task Runner & Ephemeral Execution (`n1 run` / `n1x`)**: Run `package.json` scripts with `n1 run`, or execute package binaries on demand via the standalone `n1x` command (and `n1 x`) backed by an isolated cache.
+- **Built-In Integrity & Safety**: Enforces SHA-256 verification for Node.js archives, SRI (`sha512` / `sha1`) verification for npm tarballs, Zip Slip protection, and atomic same-filesystem extraction.
+
+---
+
+## Installation & Setup
+
+### Install with Go (Go 1.27+)
+
+```bash
+go install github.com/tako-dayo8/n1/cmd/n1@latest
+```
+
+### Initial Setup
+
+```bash
+n1 setup
+```
+
+`n1 setup` idempotently performs the following:
+
+1. Creates the required directory layout under `~/.n1/`
+2. Installs transparent shims (`node`, `n1x`) in `~/.n1/bin/`
+3. Adds `~/.n1/bin` to your shell `PATH` (`bash` / `zsh` / `fish` / `.profile`, or the user `Path` environment variable on Windows)
+
+To skip automatic shell profile edits and print manual instructions instead:
+
+```bash
+n1 setup --no-modify-path
+```
+
+---
+
+## Quick Start
+
+```bash
+# 1. Initialize n1 (first time only)
+n1 setup
+# Reload your shell (or run the printed source command)
+
+# 2. Create a new project
+n1 init my-app
+cd my-app
+
+# 3. Pin a Node.js version (auto-downloads if not installed)
+n1 use 22
+node -v
+
+# 4. Add dependencies (updates package.json, n1.lock, and node_modules)
+n1 add express
+n1 add -D typescript
+
+# 5. Run a script from package.json
+n1 run build
+
+# 6. Execute a package binary ephemerally (n1x or n1 x)
+n1x cowsay "hello n1"
+n1x typescript@5.7.2 --version
+```
+
+---
+
+## Command Reference
+
+### Setup & Project Initialization
+
+| Command | Description |
+| :--- | :--- |
+| `n1 setup [--no-modify-path]` | Initialize `~/.n1`, install `node` / `n1x` shims, and configure `PATH` |
+| `n1 init [project-name] [-y]` | Generate a minimal `package.json` (creates `project-name` directory if provided) |
+
+### Node.js Runtime Management
+
+| Command | Description |
+| :--- | :--- |
+| `n1 use <version>` | Install (if needed) and pin the resolved Node.js version in `.node-version` |
+| `n1 use -g <version>` (`--global`) | Install (if needed) and set the global default version (`~/.n1/default-version`) |
+| `n1 node install <version...>` (`n1 node i`) | Download and install one or more Node.js versions without switching (e.g. `n1 node install 22 24 lts`) |
+| `n1 list` (`n1 ls`) `[--installed] [--lts] [--all]` | List locally `Installed:` and remote `Available:` Node.js versions |
+
+### Package Management
+
+| Command | Description |
+| :--- | :--- |
+| `n1 add <pkg...> [-D\|--save-dev]` | Resolve packages and update `package.json`, `n1.lock`, and `node_modules` |
+| `n1 install` (`n1 i`) `[--frozen-lockfile]` | Materialize `node_modules` from `n1.lock` / `package.json` (`--frozen-lockfile` fails on missing or mismatched lockfile) |
+| `n1 remove <pkg...>` (`n1 rm`) | Remove packages and prune orphaned transitive dependencies from `package.json`, `n1.lock`, and `node_modules` |
+
+### Execution & Shims
+
+| Command | Description |
+| :--- | :--- |
+| `n1 run [script] [args...]` | Run a `package.json` script (lists available scripts when called with no arguments; supports forwarding args after `--`) |
+| `n1x <pkg>[@<version>] [args...]` (`n1 x`) | Run a local `node_modules/.bin` executable if present (when no version is specified), otherwise run from an isolated cache |
+| `node [args...]` | Transparent shim that detects the active Node.js version and forwards arguments, stdio, and exit code |
+
+> **Note**: Only `node` is installed as a transparent shim. `npm`, `npx`, and `corepack` shims are intentionally not created.
+
+---
+
+## Automatic Node.js Version Detection
+
+When running `node`, `n1 run`, `n1x`, or `n1 list`, `n1` walks upward from the current directory and resolves the Node.js version in the following priority order:
+
+1. **`.node-version`** (first line, optional leading `v`)
+2. **`.nvmrc`** (supports aliases such as `lts/*`)
+3. **`package.json` (`engines.node`)** (SemVer range; prefers the latest matching LTS release, falling back to the latest matching stable release)
+4. **Global default** (`~/.n1/default-version`, set via `n1 use -g`)
+5. **Fallback**: Automatically resolves and installs the latest LTS release
+
+Within each directory, checks run in order `1 -> 2 -> 3` before moving to the parent directory.
+
+### Supported Version Specifiers
+
+- Exact versions: `22.11.0`, `v22.11.0` (prereleases are only installed when explicitly specified by exact version)
+- Partial versions: `22`, `22.11` (resolves to the latest stable release in that line)
+- Aliases: `lts`, `lts/*` (latest LTS), `latest` (latest stable release)
+- SemVer ranges (primarily in `engines.node`): `>=18 <23`, `^20.10.0`, `~22.0.0`, etc.
+
+---
+
+## `n1.lock` (TOML Lockfile)
+
+`n1.lock` records a **logical dependency graph** independent of the physical `node_modules` layout. Packages and map keys are always sorted deterministically for reproducible installs and minimal Git diffs.
+
+```toml
+lockfile_version = 1
+
+[root]
+name = "my-app"
+
+[root.dependencies]
+express = "^4.21.0"
+
+[root.dev_dependencies]
+typescript = "^5.7.0"
+
+[root.resolved]
+express = "4.21.2"
+typescript = "5.7.2"
+
+[[packages]]
+name = "typescript"
+version = "5.7.2"
+resolved = "https://registry.npmjs.org/typescript/-/typescript-5.7.2.tgz"
+integrity = "sha512-..."
+
+[packages.bin]
+tsc = "bin/tsc"
+tsserver = "bin/tsserver"
+```
+
+---
+
+## Directory Layout & Environment Variables
+
+### `~/.n1` Layout
+
+```text
+~/.n1/                              # Configurable via N1_HOME
+├── default-version                 # Global default Node.js version
+├── bin/                            # Directory added to PATH
+│   ├── n1                          # Main binary
+│   ├── n1x  -> n1                  # Ephemeral package runner
+│   └── node -> n1                  # Transparent Node.js shim
+├── toolchains/                     # Extracted Node.js toolchains
+├── cache/
+│   ├── node-index.json             # Cached Node.js release index
+│   ├── metadata/                   # npm abbreviated metadata (ETag cached)
+│   ├── store/                      # Extracted package store (hardlink source)
+│   └── x/                          # Isolated execution cache for n1x
+└── tmp/                            # Same-filesystem staging dir for atomic extraction
+```
+
+### Environment Variables
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `N1_HOME` | `~/.n1` | Root directory for global data, toolchains, and caches |
+| `N1_NODE_MIRROR` | `https://nodejs.org/dist` | Base URL for Node.js distribution downloads |
+| `N1_REGISTRY` | `https://registry.npmjs.org` | Base URL for the npm registry |
+| `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` | Go standard (`http.ProxyFromEnvironment`) | HTTP/HTTPS proxy configuration |
+
+---
+
+## Current Limitations (Phase 1 MVP) & Roadmap
+
+To keep Phase 1 focused and reliable, the following are intentionally out of scope for MVP (many are planned for Phase 2+):
+
+- **Strict (`pnpm`-style) `node_modules` layout**: Phase 1 uses `HoistedLinker` (flat layout with nested conflict resolution). The `Linker` interface is already decoupled to support selectable layouts in Phase 2+.
+- **Monorepo / Workspaces**: `package.json` `workspaces` is not yet supported.
+- **`optionalDependencies` & `peerDependencies`**: Automatic resolution (including OS/CPU filtering) is planned for Phase 2.
+- **Lifecycle script auto-execution**: `preinstall` / `install` / `postinstall` / `prepare` and `pre<script>` / `post<script>` hooks in `n1 run` are not executed automatically.
+- **Private registry authentication**: `.npmrc` parsing and auth tokens are not yet supported.
+- **Foreign lockfile migration**: Importing/exporting `package-lock.json`, `pnpm-lock.yaml`, or `yarn.lock` is not supported.
+
+---
+
+## License
+
+This project is licensed under the [Mozilla Public License 2.0](./LICENSE) (MPL-2.0).
