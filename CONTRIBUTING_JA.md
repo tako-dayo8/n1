@@ -38,9 +38,10 @@
 ### ローカルでのビルドとテスト
 
 ```bash
-# リポジトリのクローン
-git clone https://github.com/tako-dayo8/n1.git
+# GitHub 上で https://github.com/tako-dayo8/n1 を Fork してからクローン
+git clone https://github.com/<your-username>/n1.git
 cd n1
+git remote add upstream https://github.com/tako-dayo8/n1.git
 
 # バイナリのビルド
 go build -o n1 ./cmd/n1
@@ -84,19 +85,22 @@ scripts/            # ワンライナーインストーラ（install.sh, install
 
 ## ブランチ運用と Pull Request の流れ
 
-`v0.1.0` 以降、機能開発およびバグ修正はブランチ → Pull Request 経由で進めます：
+`v0.1.0` 以降、機能開発およびバグ修正は Fork → ブランチ → Pull Request 経由で進めます：
 
-1. **最新の `main` から作業ブランチを作成**:
+1. **本家 `main` と同期し、自分の Fork 上に作業ブランチを作成**:
    ```bash
-   git checkout main
-   git pull origin main
-   git checkout -b feat/short-description   # または fix/..., docs/..., refactor/...
+   git fetch upstream
+   git checkout -b feat/short-description upstream/main   # または fix/..., docs/..., refactor/...
    ```
+   *（書き込み権限のあるメンテナーは `origin/main` から直接ブランチを作成できます。）*
 2. **目的を絞った変更**を行い、対応する単体・結合テストを追加／更新します。
 3. ユーザー向け挙動が変わる場合は **ドキュメント**（`README.md` / `README_JA.md` 等）もあわせて更新します。
 4. [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) に準じた **ローカル検証**（下記参照）を実行します。
-5. `main` 向けの **Pull Request を作成**し、PR テンプレートに沿って変更内容・検証結果・AI 利用有無を記入します。
-6. **CI 通過とレビュー完了後にマージ**: Lint & Security、3 OS `-race` テスト、6 ターゲットクロスコンパイル、3 OS インストーラテストのすべてが通ることを確認します。
+5. **自分の Fork へ push し、`tako-dayo8/n1` の `main` 向け Pull Request を作成**（PR テンプレートに沿って記入）:
+   ```bash
+   git push -u origin feat/short-description
+   ```
+6. **CI 通過とレビュー完了後にマージ**: Lint & Security、3 OS `-race` テスト、6 ターゲットクロスコンパイル、3 OS インストーラテストのすべてが通ることを確認します（初回コントリビュータの PR では、メンテナーの承認後に CI が実行されます）。
 
 > メンテナーによる軽微なドキュメント修正や保守作業は柔軟に対応する場合がありますが、機能実装や挙動変更は PR と CI を通してマージします。
 

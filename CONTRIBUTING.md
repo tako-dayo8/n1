@@ -38,9 +38,10 @@ This project adheres to the [Contributor Covenant Code of Conduct](./CODE_OF_CON
 ### Building and Testing Locally
 
 ```bash
-# Clone the repository
-git clone https://github.com/tako-dayo8/n1.git
+# Fork https://github.com/tako-dayo8/n1 on GitHub, then clone your fork
+git clone https://github.com/<your-username>/n1.git
 cd n1
+git remote add upstream https://github.com/tako-dayo8/n1.git
 
 # Build the binary
 go build -o n1 ./cmd/n1
@@ -84,19 +85,22 @@ scripts/            # One-liner installers (install.sh, install.ps1)
 
 ## Branching & Pull Request Workflow
 
-From `v0.1.0` onward, feature development and bug fixes follow a branch-and-PR workflow:
+From `v0.1.0` onward, feature development and bug fixes follow a fork-and-PR workflow:
 
-1. **Create a branch** from the latest `main`:
+1. **Sync with upstream `main` and create a branch** in your fork:
    ```bash
-   git checkout main
-   git pull origin main
-   git checkout -b feat/short-description   # or fix/..., docs/..., refactor/...
+   git fetch upstream
+   git checkout -b feat/short-description upstream/main   # or fix/..., docs/..., refactor/...
    ```
+   *(Maintainers with write access may branch directly from `origin/main`.)*
 2. **Make focused changes** with appropriate unit/integration tests.
 3. **Update documentation** (`README.md` / `README_JA.md`, flags, env vars) if user-facing behavior changes.
 4. **Run local checks** matching [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) (see below).
-5. **Open a Pull Request** targeting `main` and fill out the PR template.
-6. **Pass CI and review**: All CI checks (Lint & Security, 3-OS `-race` Tests, 6-target Cross-Compile, and 3-OS Installer Tests) must pass before merging.
+5. **Push to your fork and open a Pull Request** targeting `tako-dayo8/n1` (`main`), filling out the PR template:
+   ```bash
+   git push -u origin feat/short-description
+   ```
+6. **Pass CI and review**: All CI checks (Lint & Security, 3-OS `-race` Tests, 6-target Cross-Compile, and 3-OS Installer Tests) must pass before merging. For first-time contributors, a maintainer will approve CI execution on the PR.
 
 > Maintainers may handle trivial documentation or maintenance updates flexibly, while feature and behavioral changes go through PRs and CI.
 
