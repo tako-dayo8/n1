@@ -19,13 +19,59 @@ Node.js のランタイム管理（nvm / fnm）とパッケージ管理（npm / 
 
 ## インストール & セットアップ
 
+### ワンライナーインストーラ（推奨・Go / Node.js 不要）
+
+**macOS / Linux / WSL2:**
+
+```bash
+curl -LsSf https://github.com/tako-dayo8/n1/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://github.com/tako-dayo8/n1/releases/latest/download/install.ps1 | iex"
+```
+
+インストーラは `SHA256SUMS.txt` を用いてアーカイブの SHA-256 チェックサムを検証した上で、静的バイナリを `~/.n1/bin/`（Windows は `%USERPROFILE%\.n1\bin\`）へ配置し、`n1 setup`（`node` / `n1x` シム生成および `PATH` 設定）まで自動で実行します。完了後はシェルを再読み込みするだけで利用できます。
+
+#### インストーラのオプション
+
+実行時に以下の環境変数を指定してインストール動作をカスタマイズできます：
+
+| 環境変数 | デフォルト | 用途 |
+| :--- | :--- | :--- |
+| `N1_VERSION` | `latest` | インストールするバージョン（例: `latest`, `v0.1.0`, `0.1.0`） |
+| `N1_HOME` | `~/.n1`（Windows: `%USERPROFILE%\.n1`） | インストール先ルートディレクトリ（バイナリは `<N1_HOME>/bin/` に配置） |
+| `N1_NO_MODIFY_PATH` | 未設定（`0`） | `1` または `true` を指定すると `n1 setup --no-modify-path` を実行し、シェル設定の自動変更を抑止 |
+
+例（バージョンを指定し、シェル設定ファイルを自動変更せずにインストールする場合）：
+
+```bash
+# macOS / Linux / WSL2
+curl -LsSf https://github.com/tako-dayo8/n1/releases/latest/download/install.sh | N1_VERSION=v0.1.0 N1_NO_MODIFY_PATH=1 sh
+```
+
+```powershell
+# Windows (PowerShell)
+$env:N1_VERSION = "v0.1.0"
+$env:N1_NO_MODIFY_PATH = "1"
+powershell -ExecutionPolicy ByPass -c "irm https://github.com/tako-dayo8/n1/releases/latest/download/install.ps1 | iex"
+```
+
+### 手動ダウンロード（GitHub Releases）
+
+Linux / macOS / Windows（`amd64` / `arm64`）向けの事前ビルド済み静的アーカイブおよび `SHA256SUMS.txt` は [GitHub Releases](https://github.com/tako-dayo8/n1/releases) から直接ダウンロードできます。アーカイブ内の `n1`（`n1.exe`）を展開して `~/.n1/bin/`（または `PATH` の通ったディレクトリ）に配置したあと、`n1 setup` を実行してください。
+
 ### Go でのインストール（Go 1.27+）
 
 ```bash
 go install github.com/tako-dayo8/n1/cmd/n1@latest
 ```
 
-### 初期セットアップ
+### 初期セットアップ（手動配置 / `go install` 利用時）
+
+手動ダウンロードまたは `go install` で導入した場合は、続けて `n1 setup` を実行してください（ワンライナーインストーラ利用時は自動実行されます）：
 
 ```bash
 n1 setup
@@ -47,27 +93,25 @@ n1 setup --no-modify-path
 
 ## クイックスタート
 
-```bash
-# 1. 初期セットアップ（初回のみ）
-n1 setup
-# シェルを再読み込み（または案内された source コマンドを実行）
+ワンライナーインストーラで導入した場合は、シェルを再読み込みしてから始められます（手動配置または `go install` の場合は先に `n1 setup` を実行してください）。
 
-# 2. 新規プロジェクトを作成
+```bash
+# 1. 新規プロジェクトを作成
 n1 init my-app
 cd my-app
 
-# 3. Node.js バージョンをピン留め（未導入なら自動取得）
+# 2. Node.js バージョンをピン留め（未導入なら自動取得）
 n1 use 22
 node -v
 
-# 4. パッケージを追加（package.json / n1.lock / node_modules を更新）
+# 3. パッケージを追加（package.json / n1.lock / node_modules を更新）
 n1 add express
 n1 add -D typescript
 
-# 5. package.json の scripts を実行
+# 4. package.json の scripts を実行
 n1 run build
 
-# 6. パッケージバイナリを即実行（n1x または n1 x）
+# 5. パッケージバイナリを即実行（n1x または n1 x）
 n1x cowsay "hello n1"
 n1x typescript@5.7.2 --version
 ```
@@ -190,10 +234,12 @@ tsserver = "bin/tsserver"
 
 | 環境変数 | デフォルト | 用途 |
 | :--- | :--- | :--- |
-| `N1_HOME` | `~/.n1` | グローバルデータ・キャッシュのルートディレクトリ |
+| `N1_HOME` | `~/.n1`（Windows: `%USERPROFILE%\.n1`） | バイナリ・グローバルデータ・キャッシュのルートディレクトリ |
 | `N1_NODE_MIRROR` | `https://nodejs.org/dist` | Node.js 配布元ミラー URL |
 | `N1_REGISTRY` | `https://registry.npmjs.org` | npm レジストリ URL |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` | Go 標準 (`http.ProxyFromEnvironment`) | プロキシ設定 |
+
+インストーラ専用の環境変数（`N1_VERSION`、`N1_NO_MODIFY_PATH`）については「[インストーラのオプション](#インストーラのオプション)」を参照してください。
 
 ---
 

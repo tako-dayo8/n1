@@ -19,13 +19,59 @@ An all-in-one, `uv` / `uvx`-inspired CLI that unifies Node.js runtime management
 
 ## Installation & Setup
 
+### One-Liner Installer (Recommended — No Go or Node.js Required)
+
+**macOS / Linux / WSL2:**
+
+```bash
+curl -LsSf https://github.com/tako-dayo8/n1/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://github.com/tako-dayo8/n1/releases/latest/download/install.ps1 | iex"
+```
+
+The installer verifies the archive's SHA-256 checksum against `SHA256SUMS.txt`, places the static binary in `~/.n1/bin/` (or `%USERPROFILE%\.n1\bin\` on Windows), and automatically runs `n1 setup` to create the `node` / `n1x` shims and configure your `PATH`. Reload your shell once installation finishes.
+
+#### Installer Options
+
+Customize the installation by setting environment variables before running the installer:
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `N1_VERSION` | `latest` | Version to install (e.g. `latest`, `v0.1.0`, or `0.1.0`) |
+| `N1_HOME` | `~/.n1` (Windows: `%USERPROFILE%\.n1`) | Installation root directory (binary is placed in `<N1_HOME>/bin/`) |
+| `N1_NO_MODIFY_PATH` | unset (`0`) | Set to `1` or `true` to run `n1 setup --no-modify-path` and skip automatic shell profile edits |
+
+Example (install a specific version without modifying shell profiles):
+
+```bash
+# macOS / Linux / WSL2
+curl -LsSf https://github.com/tako-dayo8/n1/releases/latest/download/install.sh | N1_VERSION=v0.1.0 N1_NO_MODIFY_PATH=1 sh
+```
+
+```powershell
+# Windows (PowerShell)
+$env:N1_VERSION = "v0.1.0"
+$env:N1_NO_MODIFY_PATH = "1"
+powershell -ExecutionPolicy ByPass -c "irm https://github.com/tako-dayo8/n1/releases/latest/download/install.ps1 | iex"
+```
+
+### Manual Download (GitHub Releases)
+
+Prebuilt static archives for Linux, macOS, and Windows (`amd64` / `arm64`) along with `SHA256SUMS.txt` are available on the [GitHub Releases](https://github.com/tako-dayo8/n1/releases) page. Extract the `n1` (`n1.exe`) binary into `~/.n1/bin/` (or another directory on your `PATH`), then run `n1 setup`.
+
 ### Install with Go (Go 1.27+)
 
 ```bash
 go install github.com/tako-dayo8/n1/cmd/n1@latest
 ```
 
-### Initial Setup
+### Initial Setup (Manual / `go install` Users)
+
+If you installed `n1` manually or via `go install`, run `n1 setup` afterward (the one-liner installer runs this automatically):
 
 ```bash
 n1 setup
@@ -47,27 +93,25 @@ n1 setup --no-modify-path
 
 ## Quick Start
 
-```bash
-# 1. Initialize n1 (first time only)
-n1 setup
-# Reload your shell (or run the printed source command)
+After installing with the one-liner installer, reload your shell (if you installed manually or via `go install`, run `n1 setup` first).
 
-# 2. Create a new project
+```bash
+# 1. Create a new project
 n1 init my-app
 cd my-app
 
-# 3. Pin a Node.js version (auto-downloads if not installed)
+# 2. Pin a Node.js version (auto-downloads if not installed)
 n1 use 22
 node -v
 
-# 4. Add dependencies (updates package.json, n1.lock, and node_modules)
+# 3. Add dependencies (updates package.json, n1.lock, and node_modules)
 n1 add express
 n1 add -D typescript
 
-# 5. Run a script from package.json
+# 4. Run a script from package.json
 n1 run build
 
-# 6. Execute a package binary ephemerally (n1x or n1 x)
+# 5. Execute a package binary ephemerally (n1x or n1 x)
 n1x cowsay "hello n1"
 n1x typescript@5.7.2 --version
 ```
@@ -190,10 +234,12 @@ tsserver = "bin/tsserver"
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `N1_HOME` | `~/.n1` | Root directory for global data, toolchains, and caches |
+| `N1_HOME` | `~/.n1` (Windows: `%USERPROFILE%\.n1`) | Root directory for binaries, global data, toolchains, and caches |
 | `N1_NODE_MIRROR` | `https://nodejs.org/dist` | Base URL for Node.js distribution downloads |
 | `N1_REGISTRY` | `https://registry.npmjs.org` | Base URL for the npm registry |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` | Go standard (`http.ProxyFromEnvironment`) | HTTP/HTTPS proxy configuration |
+
+For installer-specific environment variables (`N1_VERSION`, `N1_NO_MODIFY_PATH`), see [Installer Options](#installer-options).
 
 ---
 
