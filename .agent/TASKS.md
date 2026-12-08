@@ -17,7 +17,6 @@
 
 ## 未着手 (Todo)
 
-- [ ] **CI/CD Phase 1 初回リモート稼働確認**: コミット・`origin/main` プッシュ後、GitHub Actions 上で `ci.yml` 全ジョブ（Linux / macOS / Windows）のグリーン確認（および初回タグリリース時の `release.yml` 確認）
 - [ ] **CI/CD Phase 2（将来拡張候補）**: GHCR Docker イメージ公開、Docker 実環境 E2E ワークフロー（`e2e.yml`）、Homebrew Tap / Scoop / Winget 配布
 - [ ] **本体 Phase 2（将来拡張候補）**: `optionalDependencies` OS/CPU フィルタ、`StrictLinker` (pnpm 型)、Workspaces、`.npmrc` 認証、ライフサイクルスクリプト明示実行など
 
@@ -40,3 +39,8 @@
 - [x] ドキュメント・ライセンス整備: 英語版 `README.md`・日本語版 `README_JA.md`（相互リンク付き）および `LICENSE`（Mozilla Public License 2.0）の作成・レビュー反映・コミット＆プッシュ (2026-12-08)
 - [x] CI/CD Phase 1 設計仕様書（`.agent/docs/CI_CD.md`）策定およびタスク・メモリ整理 (2026-12-08)
 - [x] CI/CD Phase 1 実装（`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `.golangci.yml`, `.github/dependabot.yml`, `scripts/install.sh`, `scripts/install.ps1`, `README.md`, `README_JA.md`）を `/swarm` 並列実装・1対1レビュー・独立テスト・統合ゲートまで完了 (2026-12-08)
+- [x] 初回 CI 失敗修正（`golangci-lint` `v2.15.0` 化・`.golangci.yml` 調整・`linker` `slices.Concat` & `os.SameFile` Windows 対応・テストモック `httptest.NewUnstartedServer` `-race` 修正・Windows `installer-test` の `$LASTEXITCODE` リセット）を実装・Docker ローカル検証通過 (2026-12-08)
+- [x] Windows `DefaultPackageName` 修正（`internal/project/project.go`: `.` / `..` 以外のパスで Windows `GetFullPathNameW` による末尾ドット自動除去を回避） (2026-12-08)
+- [x] GitHub Actions `ci.yml` 初回全ジョブ（`Lint & Security`・3 OS `-race` `Test`・6 ターゲット `Cross-Compile`・3 OS `Installer Test`）グリーン確認完了 (2026-12-08)
+- [x] GitHub Actions `release.yml` 初回稼働確認（`v0.1.0-rc.1` プレリリース公開・実環境ワンライナーインストール疎通確認、および初回正式リリース `v0.1.0` タグ公開完了 — **CI/CD Phase 1 全工程完了**） (2026-12-08)
+- [x] プロジェクト外枠・OSS 運用基盤整備（`CONTRIBUTING.md`, `CONTRIBUTING_JA.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `.github/ISSUE_TEMPLATE/*`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/release.yml`, `.gitignore` 作成、および `README{,_JA}.md`・`.agent/{RULE,MEMORY}.md` 同期・検証完了） (2026-12-08)

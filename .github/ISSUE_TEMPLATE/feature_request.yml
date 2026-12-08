@@ -1,0 +1,42 @@
+name: Feature Request
+description: Propose a new feature or enhancement / 新機能や改善を提案する
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for proposing an improvement to **n1**! Both **English and Japanese** are welcome.
+        You can also check the current [Roadmap in README.md](https://github.com/tako-dayo8/n1/blob/main/README.md#current-limitations-phase-1-mvp--roadmap) to see what is already planned.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation / 課題・背景
+      description: What problem does this solve, or what workflow are you trying to improve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution / 提案内容
+      description: Describe the CLI UX, flags, configuration, or behavior you would like to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered / 検討した代替案
+      description: Are there other approaches or workarounds you considered?
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context / 補足情報
+      description: Links to related tools (uv, fnm, pnpm, etc.), examples, or edge cases.
+    validations:
+      required: false

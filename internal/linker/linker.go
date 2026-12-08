@@ -602,7 +602,7 @@ func generateBinEntries(nodeModulesDir string, placements []Placement, rootDeps 
 	}
 
 	// Process transitive top-level packages first so root direct dependencies always win collisions.
-	ordered := append(transitiveTop, rootTop...)
+	ordered := slices.Concat(transitiveTop, rootTop)
 	for _, p := range ordered {
 		pkgDestDir := filepath.Join(nodeModulesDir, filepath.FromSlash(p.RelPath))
 		realPkgDestDir, err := filepath.EvalSymlinks(pkgDestDir)

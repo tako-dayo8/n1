@@ -27,6 +27,10 @@
 ## 2. Git 運用ルール
 
 - リモートリポジトリ (`origin`): `git@github.com:tako-dayo8/n1.git`
+- **ブランチ・PR 運用（`v0.1.0` 以降）**:
+  - 機能開発・バグ修正・挙動変更は、`main` から作業ブランチ（`feat/...`, `fix/...`, `refactor/...` 等）を切り、Pull Request → CI 全ジョブ通過後に `main` へマージする運用を原則とする。
+  - 軽微なドキュメント更新やメンテ作業は状況に応じて柔軟に対応する。
+  - 外部・内部を問わず AI 支援コントリビューションの基準（コードの理解・検証責任・PR 説明での利用開示）を遵守する。
 - コミットメッセージは **`<変更箇所>: <内容>`** の形式とする（Conventional Commits の `chore:` や `feat:` ではなく、`go`・`git`・`cli`・`agent` などの変更箇所・コンポーネント名をプレフィックスにする）。
   - 例: `git: ignore lock file`、`cli: update ux`、`agent: update commit message rule`
 - 破壊的な Git 操作（`push --force`, `reset --hard` 等）はユーザーの明示的な許可なく実行しない。

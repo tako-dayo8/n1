@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/tako-dayo8/n1/internal/linker"
@@ -450,32 +449,24 @@ func TestHoistedLinkerLinkHardlinkAndNestedLayout(t *testing.T) {
 	assertFileContent(t, filepath.Join(nm, "c", "node_modules", "ms", "index.js"), "module.exports = '2.0.0';")
 	assertFileContent(t, filepath.Join(nm, "@types", "node", "index.d.ts"), "declare module 'node:fs' {}")
 
-	// Verify Unix hardlink inode match between store file and node_modules file.
-	if runtime.GOOS != "windows" {
-		pairs := [][2]string{
-			{filepath.Join(dirA, "lib", "index.js"), filepath.Join(nm, "a", "lib", "index.js")},
-			{filepath.Join(dirMS213, "index.js"), filepath.Join(nm, "ms", "index.js")},
-			{filepath.Join(dirMS200, "index.js"), filepath.Join(nm, "c", "node_modules", "ms", "index.js")},
-			{filepath.Join(dirTypes, "index.d.ts"), filepath.Join(nm, "@types", "node", "index.d.ts")},
+	// Verify hardlink file identity between store file and node_modules file.
+	pairs := [][2]string{
+		{filepath.Join(dirA, "lib", "index.js"), filepath.Join(nm, "a", "lib", "index.js")},
+		{filepath.Join(dirMS213, "index.js"), filepath.Join(nm, "ms", "index.js")},
+		{filepath.Join(dirMS200, "index.js"), filepath.Join(nm, "c", "node_modules", "ms", "index.js")},
+		{filepath.Join(dirTypes, "index.d.ts"), filepath.Join(nm, "@types", "node", "index.d.ts")},
+	}
+	for _, pair := range pairs {
+		srcInfo, err := os.Stat(pair[0])
+		if err != nil {
+			t.Fatalf("stat store file %s: %v", pair[0], err)
 		}
-		for _, pair := range pairs {
-			srcInfo, err := os.Stat(pair[0])
-			if err != nil {
-				t.Fatalf("stat store file %s: %v", pair[0], err)
-			}
-			dstInfo, err := os.Stat(pair[1])
-			if err != nil {
-				t.Fatalf("stat linked file %s: %v", pair[1], err)
-			}
-			srcStat, ok1 := srcInfo.Sys().(*syscall.Stat_t)
-			dstStat, ok2 := dstInfo.Sys().(*syscall.Stat_t)
-			if !ok1 || !ok2 {
-				t.Fatalf("expected *syscall.Stat_t for %s and %s", pair[0], pair[1])
-			}
-			if srcStat.Ino != dstStat.Ino || srcStat.Dev != dstStat.Dev {
-				t.Errorf("hardlink mismatch for %s -> %s: store (dev=%d, ino=%d) != linked (dev=%d, ino=%d)",
-					pair[0], pair[1], srcStat.Dev, srcStat.Ino, dstStat.Dev, dstStat.Ino)
-			}
+		dstInfo, err := os.Stat(pair[1])
+		if err != nil {
+			t.Fatalf("stat linked file %s: %v", pair[1], err)
+		}
+		if !os.SameFile(srcInfo, dstInfo) {
+			t.Errorf("hardlink mismatch for %s -> %s: store and linked file are not the same file", pair[0], pair[1])
 		}
 	}
 }

@@ -207,6 +207,9 @@ func TestSetupCommand(t *testing.T) {
 	}
 
 	t.Run("creates N1_HOME layout, installs node/n1x shims, and appends PATH to isolated bashrc", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix shell profile (.bashrc) PATH modification test")
+		}
 		home := t.TempDir()
 		n1Home := filepath.Join(t.TempDir(), "n1-home")
 		t.Setenv("HOME", home)
@@ -259,6 +262,9 @@ func TestSetupCommand(t *testing.T) {
 	})
 
 	t.Run("idempotent on repeated runs without duplicating bashrc entry", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix shell profile (.bashrc) PATH modification test")
+		}
 		home := t.TempDir()
 		n1Home := filepath.Join(t.TempDir(), "n1-home-idempotent")
 		t.Setenv("HOME", home)
@@ -822,7 +828,7 @@ func newCLIMockMirror(t *testing.T) *cliMockMirror {
 	}
 
 	mirror := &cliMockMirror{}
-	mirror.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mirror.server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mirror.totalHits.Add(1)
 
 		if r.URL.Path == "/index.json" {
@@ -865,6 +871,7 @@ func newCLIMockMirror(t *testing.T) *cliMockMirror {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		_, _ = w.Write(data)
 	}))
+	mirror.server.Start()
 	t.Cleanup(mirror.server.Close)
 	return mirror
 }
@@ -1667,16 +1674,12 @@ func buildN1Binary(t *testing.T) string {
 	}
 	binPath := filepath.Join(t.TempDir(), binName)
 
-	buildCmd := exec.Command("go", "build", "-o", binPath, "../../cmd/n1")
+	buildCmd := exec.Command("go", "build", "-buildvcs=false", "-o", binPath, "../../cmd/n1")
 	out, err := buildCmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("failed to build cmd/n1: %v\noutput:\n%s", err, string(out))
 	}
 	return binPath
-}
-
-func isolatedEnv(n1Home, home, shell, nodeMirror string) []string {
-	return isolatedEnvWithRegistry(n1Home, home, shell, nodeMirror, "http://127.0.0.1:1")
 }
 
 func isolatedEnvWithRegistry(n1Home, home, shell, nodeMirror, registryURL string) []string {
@@ -1778,6 +1781,9 @@ func TestBinaryE2E(t *testing.T) {
 	})
 
 	t.Run("n1 setup creates dirs, writes PATH to isolated bashrc, and is idempotent", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix shell profile (.bashrc) PATH modification test")
+		}
 		setupHome := t.TempDir()
 		setupN1Home := filepath.Join(t.TempDir(), "e2e-setup-n1-home")
 
@@ -2230,7 +2236,7 @@ exit "$code"
 	}
 
 	mirror := &cliMockMirror{}
-	mirror.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mirror.server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mirror.totalHits.Add(1)
 
 		if r.URL.Path == "/index.json" {
@@ -2273,6 +2279,7 @@ exit "$code"
 		w.Header().Set("Content-Type", "application/octet-stream")
 		_, _ = w.Write(data)
 	}))
+	mirror.server.Start()
 	t.Cleanup(mirror.server.Close)
 	return mirror
 }
@@ -2549,7 +2556,8 @@ func newCLIMockNPMRegistry(t *testing.T, pkgs map[string]cliMockPkgEntry) *cliMo
 		}
 	}
 
-	r.server = httptest.NewServer(http.HandlerFunc(r.handleHTTP))
+	r.server = httptest.NewUnstartedServer(http.HandlerFunc(r.handleHTTP))
+	r.server.Start()
 	t.Cleanup(r.server.Close)
 	return r
 }
@@ -2598,8 +2606,8 @@ func (r *cliMockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request
 	pkgName := strings.TrimPrefix(req.URL.Path, "/")
 	r.mu.RLock()
 	entry, ok := r.packages[pkgName]
-	r.mu.RUnlock()
 	if !ok {
+		r.mu.RUnlock()
 		http.NotFound(w, req)
 		return
 	}
@@ -2644,6 +2652,7 @@ func (r *cliMockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request
 			},
 		}
 	}
+	r.mu.RUnlock()
 
 	payload, err := json.Marshal(meta)
 	if err != nil {

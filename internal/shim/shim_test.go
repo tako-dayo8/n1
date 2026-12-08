@@ -548,7 +548,8 @@ func newMockNodeMirror(t *testing.T, releases []mockNodeRelease) *mockNodeMirror
 		m.shasums[clean] = fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), archiveName)
 	}
 
-	m.server = httptest.NewServer(http.HandlerFunc(m.handleHTTP))
+	m.server = httptest.NewUnstartedServer(http.HandlerFunc(m.handleHTTP))
+	m.server.Start()
 	t.Cleanup(m.server.Close)
 	return m
 }

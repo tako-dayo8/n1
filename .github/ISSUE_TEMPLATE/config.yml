@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Report / セキュリティ脆弱性の報告
+    url: https://github.com/tako-dayo8/n1/security/advisories/new
+    about: Privately report security vulnerabilities via GitHub Security Advisories (do not open public issues).
+  - name: Contributing Guide / コントリビューションガイド
+    url: https://github.com/tako-dayo8/n1/blob/main/CONTRIBUTING.md
+    about: Read the development setup, commit conventions, and PR guidelines (日本語版は CONTRIBUTING_JA.md).
