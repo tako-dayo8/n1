@@ -38,6 +38,7 @@
 - **CGO / `-race`**: 本環境には C コンパイラ（`gcc`/`clang`）が未導入で `CGO_ENABLED=0` のため、ローカルでの `go test -race` は実行不可（通常の `go test -count=1 -cover ./...` で検証し、`-race` は C コンパイラのある CI 環境等で実施する）。
 - **依存モジュール**: `github.com/spf13/cobra v1.10.2`（Step 1）、`github.com/Masterminds/semver/v3 v3.5.0`（Step 2）、`github.com/pelletier/go-toml/v2 v2.4.3`・`golang.org/x/sync v0.25.0`（Step 4）。
 - **バイナリ動作確認用 Docker サンドボックス**: ルートの `Dockerfile`（`golang:1.27-bookworm` → `debian:bookworm-slim` マルチステージ、非 root `tester`、`ca-certificates` + `libatomic1` 入り、バイナリのみ配置）から `docker build -t n1-test . && docker run --rm -it n1-test` で実機を汚さずに試せる（Node.js v26 系は `libatomic.so.1` を必要とするため `libatomic1` を同梱）。
+- **SHA-256 Git リポジトリでの `/swarm` 隔離作業**: Antigravity の `swarm` ツール `workspace: "share"` は SHA-256 リポジトリを `VCS type Unknown` と判定して失敗するため、リポジトリ外（例: `/home/kota/dev/.n1-wt-<task>/<role>`）へ `git worktree add` で隔離 worktree を作成し、`workspace: "inherit"` で各コーダーへ割り当てる方式が確実。
 
 ## 決定事項ログ
 
@@ -61,3 +62,4 @@
 | 2026-12-08 | Step 5（`internal/runner`、`n1 run`、`n1 x` / `n1x`、スタブ撤去、終了コード透過、全12パッケージテスト＆Docker フル MVP 実環境 E2E）を完了し、Phase 1 MVP 全マイルストーン達成 | 仕様書 §7 Step 5 の完了条件 (DoD) を充足 |
 | 2026-12-08 | ルートの `README.md` を英語、`README_JA.md` を日本語として相互リンクし、ライセンスを Mozilla Public License 2.0 (`MPL-2.0`) に決定 | ユーザー指示に基づくドキュメントおよびライセンス方針の確定 |
 | 2026-12-08 | CI/CD Phase 1 の実装方針を確定（純 GitHub Actions 案A・3 OS `-race` テスト・6 ターゲット GitHub Releases＋SLSA Provenance・`uv` 方式の `install.sh`/`install.ps1` 同梱公開・Dependabot）。設計書を `.agent/docs/CI_CD.md` に策定 | Go/Node 不要のワンライナー導入 UX 実現と、Git SHA-256 リポジトリ互換性の安全確保のため（GHCR / Docker E2E / Homebrew・Scoop は Phase 2 以降） |
+| 2026-12-08 | CI/CD Phase 1（`.github/workflows/{ci,release}.yml`, `.golangci.yml`, `.github/dependabot.yml`, `scripts/install.{sh,ps1}`, `README{,_JA}.md`）を `/swarm` 並列実装・1対1レビュー・独立テスト・統合ゲートまで完了（Action バージョンは `checkout@v7` / `setup-go@v7` / `golangci-lint-action@v9` / `attest-build-provenance@v4` に統一） | Go/Node 不要のワンライナー導入と 3 OS 品質ゲート・6 ターゲット自動リリース基盤を整備するため |

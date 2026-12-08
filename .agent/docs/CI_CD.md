@@ -2,7 +2,7 @@
 
 - **対象フェーズ**: CI/CD Phase 1（純 GitHub Actions ベースライン＋ワンライナーインストーラ配布）
 - **策定日**: 2026-12-08
-- **ステータス**: 設計確定（レビュー待ち → 実装予定）
+- **ステータス**: Phase 1 実装・ローカル検証完了（初回 GitHub Actions 実行確認待ち）
 
 ---
 
@@ -203,11 +203,11 @@ powershell -ExecutionPolicy ByPass -c "irm https://github.com/tako-dayo8/n1/rele
 
 ## 8. 完了条件 (Definition of Done)
 
-- [ ] `.github/workflows/ci.yml`・`.github/workflows/release.yml`・`.github/dependabot.yml`・`.golangci.yml` の構文・スキーマが妥当である
-- [ ] ローカル環境で `go vet ./...`・`go test -count=1 ./...`・6 ターゲットクロスビルドがすべて成功する
-- [ ] `scripts/install.sh` が `shellcheck`（または利用可能な POSIX `sh -n` 構文チェック）を通過し、ローカルモック HTTP サーバーを使ったエンドツーエンド検証（正常インストール・SHA-256 不一致失敗・`N1_NO_MODIFY_PATH=1`・シム生成）を通過する
-- [ ] `scripts/install.ps1` の構文・ロジック・環境変数契約が設計仕様と完全一致している
-- [ ] `README.md` / `README_JA.md` のインストール手順が新しい配布方式と一致している
+- [x] `.github/workflows/ci.yml`・`.github/workflows/release.yml`・`.github/dependabot.yml`・`.golangci.yml` の構文・スキーマが妥当である
+- [x] ローカル環境で `go vet ./...`・`go test -count=1 ./...`・6 ターゲットクロスビルドがすべて成功する
+- [x] `scripts/install.sh` が `shellcheck`（または利用可能な POSIX `sh -n` 構文チェック）を通過し、ローカルモック HTTP サーバーを使ったエンドツーエンド検証（正常インストール・SHA-256 不一致失敗・`N1_NO_MODIFY_PATH=1`・シム生成）を通過する
+- [x] `scripts/install.ps1` の構文・ロジック・環境変数契約が設計仕様と完全一致している
+- [x] `README.md` / `README_JA.md` のインストール手順が新しい配布方式と一致している
 - [ ] 初回プッシュ後、GitHub Actions 上で `ci.yml` の全ジョブ（Linux / macOS / Windows）がグリーンになる
 
 ---
