@@ -1,0 +1,260 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify tag and tests
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      is_prerelease: ${{ steps.tag.outputs.is_prerelease }}
+    steps:
+      - name: Validate release tag
+        id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          regex='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          if [[ ! "${tag}" =~ ${regex} ]]; then
+            echo "::error::Invalid release tag '${tag}'. Expected SemVer tag matching ${regex}" >&2
+            exit 1
+          fi
+
+          version="${tag#v}"
+          if [[ "${tag}" == *-* ]]; then
+            is_prerelease="true"
+          else
+            is_prerelease="false"
+          fi
+
+          {
+            echo "version=${version}"
+            echo "is_prerelease=${is_prerelease}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Verified tag=${tag} version=${version} is_prerelease=${is_prerelease}"
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Run unit tests with race detector
+        shell: bash
+        run: go test -race -count=1 ./...
+
+  build:
+    name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            binary: n1
+            ext: tar.gz
+          - goos: linux
+            goarch: arm64
+            binary: n1
+            ext: tar.gz
+          - goos: darwin
+            goarch: amd64
+            binary: n1
+            ext: tar.gz
+          - goos: darwin
+            goarch: arm64
+            binary: n1
+            ext: tar.gz
+          - goos: windows
+            goarch: amd64
+            binary: n1.exe
+            ext: zip
+          - goos: windows
+            goarch: arm64
+            binary: n1.exe
+            ext: zip
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build static binary and package archive
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET_GOOS: ${{ matrix.goos }}
+          TARGET_GOARCH: ${{ matrix.goarch }}
+          BINARY_NAME: ${{ matrix.binary }}
+          ARCHIVE_EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          out_dir="$(pwd)/dist"
+          stage_dir="$(mktemp -d)"
+          trap 'rm -rf "${stage_dir}"' EXIT
+
+          mkdir -p "${out_dir}"
+
+          CGO_ENABLED=0 GOOS="${TARGET_GOOS}" GOARCH="${TARGET_GOARCH}" \
+            go build -trimpath \
+            -ldflags="-s -w -X github.com/tako-dayo8/n1/internal/cli.Version=${VERSION}" \
+            -o "${stage_dir}/${BINARY_NAME}" \
+            ./cmd/n1
+
+          if [ "${TARGET_GOOS}" != "windows" ]; then
+            chmod 0755 "${stage_dir}/${BINARY_NAME}"
+          fi
+
+          if [ "${TARGET_GOOS}" = "linux" ] && [ "${TARGET_GOARCH}" = "amd64" ]; then
+            actual_ver="$("${stage_dir}/${BINARY_NAME}" --version)"
+            expected_ver="n1 version ${VERSION}"
+            echo "Built binary version output: ${actual_ver}"
+            if [ "${actual_ver}" != "${expected_ver}" ]; then
+              echo "::error::Expected --version output '${expected_ver}', got '${actual_ver}'" >&2
+              exit 1
+            fi
+          fi
+
+          cp LICENSE README.md "${stage_dir}/"
+
+          archive_name="n1_${VERSION}_${TARGET_GOOS}_${TARGET_GOARCH}.${ARCHIVE_EXT}"
+          if [ "${ARCHIVE_EXT}" = "tar.gz" ]; then
+            tar -czf "${out_dir}/${archive_name}" -C "${stage_dir}" "${BINARY_NAME}" LICENSE README.md
+          else
+            (cd "${stage_dir}" && zip -q "${out_dir}/${archive_name}" "${BINARY_NAME}" LICENSE README.md)
+          fi
+
+          ls -lh "${out_dir}/${archive_name}"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/n1_${{ needs.verify.outputs.version }}_${{ matrix.goos }}_${{ matrix.goarch }}.${{ matrix.ext }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and stage installers
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          expected_archives=(
+            "n1_${VERSION}_darwin_amd64.tar.gz"
+            "n1_${VERSION}_darwin_arm64.tar.gz"
+            "n1_${VERSION}_linux_amd64.tar.gz"
+            "n1_${VERSION}_linux_arm64.tar.gz"
+            "n1_${VERSION}_windows_amd64.zip"
+            "n1_${VERSION}_windows_arm64.zip"
+          )
+
+          (
+            cd dist
+            for archive in "${expected_archives[@]}"; do
+              if [ ! -f "${archive}" ]; then
+                echo "::error::Missing expected release archive: dist/${archive}" >&2
+                ls -la
+                exit 1
+              fi
+            done
+
+            shopt -s nullglob
+            archives_raw=(n1_*.tar.gz n1_*.zip)
+            if [ "${#archives_raw[@]}" -ne 6 ]; then
+              echo "::error::Expected 6 release archives in dist/, found ${#archives_raw[@]}" >&2
+              ls -la
+              exit 1
+            fi
+
+            mapfile -t archives < <(printf '%s\n' "${archives_raw[@]}" | LC_ALL=C sort)
+            sha256sum "${archives[@]}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          cat dist/SHA256SUMS.txt
+
+          for script in scripts/install.sh scripts/install.ps1; do
+            if [ ! -f "${script}" ]; then
+              echo "::error::Missing installer script: ${script}" >&2
+              exit 1
+            fi
+          done
+
+          cp scripts/install.sh scripts/install.ps1 dist/
+          chmod 0755 dist/install.sh
+          ls -la dist/
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/n1_*.tar.gz
+            dist/n1_*.zip
+            dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*)
+          if [ "${#files[@]}" -ne 9 ]; then
+            echo "::error::Expected 9 release assets in dist/, found ${#files[@]}" >&2
+            ls -la dist/
+            exit 1
+          fi
+
+          args=(
+            "${GITHUB_REF_NAME}"
+            "${files[@]}"
+            --title "${GITHUB_REF_NAME}"
+            --generate-notes
+          )
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            args+=(--prerelease)
+          fi
+
+          gh release create "${args[@]}"
