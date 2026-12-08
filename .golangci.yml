@@ -10,11 +10,12 @@ linters:
     - misspell
   settings:
     gocritic:
-      disable-all: true
-      enabled-tags:
-        - diagnostic
+      disabled-checks:
+        - ifElseChain
     misspell:
       locale: US
+      ignore-rules:
+        - hardlinked
     staticcheck:
       checks:
         - "all"

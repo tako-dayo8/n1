@@ -35,7 +35,7 @@ jobs:
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2
+          version: v2.15.0
 
       - name: Run govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
@@ -384,7 +384,9 @@ jobs:
             $env:N1_HOME = $n1HomeBad
 
             & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1
-            if ($LASTEXITCODE -eq 0) {
+            $tamperedExit = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($tamperedExit -eq 0) {
               throw "install.ps1 unexpectedly succeeded with tampered SHA256SUMS.txt"
             }
             if (Test-Path (Join-Path $n1HomeBad "bin\n1.exe")) {
