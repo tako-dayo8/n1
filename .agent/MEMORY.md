@@ -57,3 +57,4 @@
 | 2026-12-08 | `n1 node install <version...>` の複数バージョン一括指定（例: `n1 node install 22 23 24 lts`、解決済み重複除外付き）に対応（未設定時の最新 LTS 自動フォールバックは現行仕様を維持） | ユーザーとの仕様確認・改善要望に基づく拡張 |
 | 2026-12-08 | 作業着手前に `.agent/TASKS.md` の「進行中」へタスク・サブステップ・ブランチ/worktree・再開ポイントを記載し、フェーズの節目ごとに更新する中断・再開ルールを制定 | トークン上限や途中中断が起きても別セッションから安全に再開できるようにするため |
 | 2026-12-08 | Step 4（`internal/{lockfile,registry,store,linker,resolver,pkgmgr}` および `n1 add` / `n1 install` / `n1 remove`）を `/swarm` 4波体制で実装・1対1レビュー・独立テスト・Docker 実 npm 疎通まで完了 | 仕様書 §7 Step 4 の完了条件 (DoD) を充足 |
+| 2026-12-08 | Step 5（`internal/runner`、`n1 run`、`n1 x` / `n1x`、スタブ撤去、終了コード透過、全12パッケージテスト＆Docker フル MVP 実環境 E2E）を完了し、Phase 1 MVP 全マイルストーン達成 | 仕様書 §7 Step 5 の完了条件 (DoD) を充足 |

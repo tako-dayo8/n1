@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -29,6 +30,7 @@ import (
 	"github.com/tako-dayo8/n1/internal/pkgmgr"
 	"github.com/tako-dayo8/n1/internal/project"
 	"github.com/tako-dayo8/n1/internal/registry"
+	"github.com/tako-dayo8/n1/internal/runner"
 	"github.com/tako-dayo8/n1/internal/toolchain"
 )
 
@@ -776,32 +778,6 @@ func TestInitCommand(t *testing.T) {
 	})
 }
 
-func TestStubCommands(t *testing.T) {
-	cases := []struct {
-		name string
-		args []string
-	}{
-		{name: "run no args", args: []string{"run"}},
-		{name: "run script with flag", args: []string{"run", "build", "--watch"}},
-		{name: "run script with double dash", args: []string{"run", "build", "--", "--watch"}},
-		{name: "x pkg args", args: []string{"x", "cowsay", "hello"}},
-		{name: "x pkg with --help passthrough", args: []string{"x", "cowsay", "--help"}},
-		{name: "x scoped pkg with version", args: []string{"x", "@biomejs/biome@1.9.0", "check"}},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := executeCmd(cli.Options{}, tc.args...)
-			if err == nil {
-				t.Fatalf("expected error wrapping cli.ErrNotImplemented for %v, got nil", tc.args)
-			}
-			if !errors.Is(err, cli.ErrNotImplemented) {
-				t.Errorf("for %v: expected error wrapping cli.ErrNotImplemented, got: %v", tc.args, err)
-			}
-		})
-	}
-}
-
 type cliMockRelease struct {
 	Version string `json:"version"`
 	Date    string `json:"date"`
@@ -991,6 +967,16 @@ func isolateToolchainEnv(t *testing.T, n1Home, mirrorURL string) {
 	t.Helper()
 	t.Setenv(config.EnvHome, n1Home)
 	t.Setenv(config.EnvNodeMirror, mirrorURL)
+	t.Setenv(config.EnvRegistry, "http://127.0.0.1:1")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SHELL", "/bin/bash")
+}
+
+func isolateFullCLIEnv(t *testing.T, n1Home, mirrorURL, registryURL string) {
+	t.Helper()
+	t.Setenv(config.EnvHome, n1Home)
+	t.Setenv(config.EnvNodeMirror, mirrorURL)
+	t.Setenv(config.EnvRegistry, registryURL)
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("SHELL", "/bin/bash")
 }
@@ -2185,25 +2171,6 @@ func TestBinaryE2E(t *testing.T) {
 			t.Errorf("expected n1 node install 22 20 not to create default-version, stat err: %v", statErr)
 		}
 	})
-
-	t.Run("stub command exits non-zero with error message on stderr", func(t *testing.T) {
-		stubCases := [][]string{
-			{"run", "build", "--watch"},
-			{"x", "cowsay", "hello"},
-		}
-		for _, args := range stubCases {
-			_, stderr, code := runBinary(t, binPath, "", n1Home, isoHome, bashShell, args...)
-			if code == 0 {
-				t.Errorf("n1 %v: expected non-zero exit code, got 0", args)
-			}
-			if strings.TrimSpace(stderr) == "" {
-				t.Errorf("n1 %v: expected non-empty stderr error message", args)
-			}
-			if !strings.Contains(strings.ToLower(stderr), "not implemented") {
-				t.Errorf("n1 %v: expected stderr to mention 'not implemented', got %q", args, stderr)
-			}
-		}
-	})
 }
 
 func newShimMockMirror(t *testing.T) *cliMockMirror {
@@ -2462,21 +2429,72 @@ func TestShimBinaryE2E(t *testing.T) {
 		t.Errorf("expected stderr notice about latest LTS v22.11.0, got %q", fbErr)
 	}
 
-	// 6. Execute `<N1_HOME>/bin/n1x cowsay hello` -> transparent argv[0] == "n1x" dispatch into `n1 x`.
-	for _, args := range [][]string{
-		{"cowsay", "hello"},
-		{"cowsay", "--help"},
-	} {
-		xOut, xErr, xCode := runBinaryWithMirror(t, n1xShim, projDir, n1Home, isoHome, bashShell, mirror.server.URL, args...)
-		if xCode == 0 {
-			t.Fatalf("n1x %v: expected non-zero exit code, got 0 (stdout: %q)", args, xOut)
-		}
-		if !strings.Contains(strings.ToLower(xErr), "not implemented") {
-			t.Errorf("n1x %v: expected stderr to mention 'not implemented', got %q", args, xErr)
-		}
-		if !strings.Contains(xErr, "Step 5") {
-			t.Errorf("n1x %v: expected stderr to mention 'Step 5', got %q", args, xErr)
-		}
+	// 6. Execute `<N1_HOME>/bin/n1x remote-cli hello --flag` -> transparent argv[0] == "n1x"
+	//    executes real packages from local mock N1_REGISTRY with active Node.js on PATH and exact exit code propagation.
+	reg := newCLIMockNPMRegistry(t, map[string]cliMockPkgEntry{
+		"remote-cli": {
+			DistTags: map[string]string{"latest": "1.0.0"},
+			Versions: map[string]cliMockPkgVersion{
+				"1.0.0": {
+					Version: "1.0.0",
+					Bin:     map[string]string{"remote-cli": "bin/remote-cli"},
+					Files: map[string]string{
+						"bin/remote-cli": fakeCLIShellScript("REMOTE_CLI_1.0.0"),
+					},
+				},
+			},
+		},
+	})
+
+	xOut, xErr, xCode := runBinaryWithEndpoints(
+		t, n1xShim, projDir, n1Home, isoHome, bashShell, mirror.server.URL, reg.server.URL,
+		"remote-cli", "hello", "--flag",
+	)
+	if xCode != 0 {
+		t.Fatalf("n1x remote-cli hello --flag exit code = %d, want 0 (stdout: %q, stderr: %q)", xCode, xOut, xErr)
+	}
+	if !strings.Contains(xErr, "Downloading 1 package(s)...") {
+		t.Errorf("expected download progress on stderr for first uncached n1x run, got %q", xErr)
+	}
+	wantXOut := "REMOTE_CLI_1.0.0|NODE=v20.18.0|ARGS=hello --flag\n"
+	if xOut != wantXOut {
+		t.Errorf("n1x remote-cli hello --flag stdout = %q, want %q", xOut, wantXOut)
+	}
+
+	// Verify --help is forwarded to the package binary instead of intercepted by Cobra,
+	// and cached ephemeral env is reused without re-downloading tarballs.
+	reg.resetCounts()
+	helpOut, helpErr, helpCode := runBinaryWithEndpoints(
+		t, n1xShim, projDir, n1Home, isoHome, bashShell, mirror.server.URL, reg.server.URL,
+		"remote-cli", "--help",
+	)
+	if helpCode != 0 {
+		t.Fatalf("n1x remote-cli --help exit code = %d, want 0 (stderr: %q)", helpCode, helpErr)
+	}
+	if helpErr != "" {
+		t.Errorf("expected empty stderr for n1x remote-cli --help, got %q", helpErr)
+	}
+	wantHelpOut := "REMOTE_CLI_1.0.0|NODE=v20.18.0|ARGS=--help\n"
+	if helpOut != wantHelpOut {
+		t.Errorf("n1x remote-cli --help stdout = %q, want %q", helpOut, wantHelpOut)
+	}
+	if hits := reg.tarballHits.Load(); hits != 0 {
+		t.Errorf("expected 0 tarball HTTP hits on cached n1x invocation, got %d", hits)
+	}
+
+	// Verify exact non-zero exit code propagation with clean stderr (no "Error: exit status N").
+	failOut, failErr, failCode := runBinaryWithEndpoints(
+		t, n1xShim, projDir, n1Home, isoHome, bashShell, mirror.server.URL, reg.server.URL,
+		"remote-cli", "--stderr=remote-cli failed", "--exit=13",
+	)
+	if failCode != 13 {
+		t.Fatalf("n1x remote-cli --exit=13 exit code = %d, want 13 (stdout: %q, stderr: %q)", failCode, failOut, failErr)
+	}
+	if failErr != "remote-cli failed\n" {
+		t.Errorf("n1x remote-cli --exit=13 stderr = %q, want %q", failErr, "remote-cli failed\n")
+	}
+	if strings.Contains(failErr, "Error:") || strings.Contains(failErr, "exit status") {
+		t.Errorf("expected clean stderr without Cobra/runner wrapper noise, got %q", failErr)
 	}
 }
 
@@ -3149,5 +3167,706 @@ func TestPkgBinaryE2E(t *testing.T) {
 	}
 	if strings.TrimSpace(badRmErr) == "" {
 		t.Error("expected non-empty stderr on failed n1 rm")
+	}
+}
+
+func fakeCLIShellScript(tag string) string {
+	return fmt.Sprintf(`#!/bin/sh
+code=0
+for arg in "$@"; do
+  case "$arg" in
+    --stderr=*)
+      printf '%%s\n' "${arg#--stderr=}" >&2
+      ;;
+    --exit=*)
+      code="${arg#--exit=}"
+      ;;
+  esac
+done
+printf '%s|NODE=%%s|ARGS=%%s\n' "$(node -v)" "$*"
+exit "$code"
+`, tag)
+}
+
+func captureExecuteArgs(t *testing.T, args []string) (string, string, int) {
+	t.Helper()
+
+	origStdout := os.Stdout
+	origStderr := os.Stderr
+
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create stdout pipe: %v", err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		t.Fatalf("create stderr pipe: %v", err)
+	}
+
+	var outBuf, errBuf bytes.Buffer
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(&outBuf, outR)
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(&errBuf, errR)
+	}()
+
+	os.Stdout = outW
+	os.Stderr = errW
+	exitCode := func() int {
+		defer func() {
+			os.Stdout = origStdout
+			os.Stderr = origStderr
+		}()
+		return cli.ExecuteArgs(args)
+	}()
+
+	_ = outW.Close()
+	_ = errW.Close()
+	wg.Wait()
+	_ = outR.Close()
+	_ = errR.Close()
+
+	return outBuf.String(), errBuf.String(), exitCode
+}
+
+func TestRunCommand(t *testing.T) {
+	t.Run("0 args prints sorted Available scripts", func(t *testing.T) {
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		isolateFullCLIEnv(t, n1Home, "http://127.0.0.1:1", "http://127.0.0.1:1")
+
+		projDir := t.TempDir()
+		if err := project.WritePackageJSON(projDir, &project.PackageJSON{
+			Name:    "run-list-app",
+			Version: "1.0.0",
+			Scripts: map[string]string{
+				"zebra": "echo zebra",
+				"build": "echo build",
+				"alpha": "echo alpha",
+			},
+		}); err != nil {
+			t.Fatalf("WritePackageJSON: %v", err)
+		}
+
+		stdout, stderr, err := executeCmd(cli.Options{WorkDir: projDir}, "run")
+		if err != nil {
+			t.Fatalf("n1 run failed: %v (stderr: %q)", err, stderr)
+		}
+		if stderr != "" {
+			t.Errorf("expected empty stderr, got %q", stderr)
+		}
+		want := "Available scripts:\n  alpha: echo alpha\n  build: echo build\n  zebra: echo zebra\n"
+		if stdout != want {
+			t.Errorf("n1 run stdout =\n%q\nwant:\n%q", stdout, want)
+		}
+	})
+
+	t.Run("0 args prints empty-scripts message when package.json has no scripts", func(t *testing.T) {
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		isolateFullCLIEnv(t, n1Home, "http://127.0.0.1:1", "http://127.0.0.1:1")
+
+		projDir := t.TempDir()
+		if err := project.WritePackageJSON(projDir, &project.PackageJSON{
+			Name:    "run-empty-app",
+			Version: "1.0.0",
+		}); err != nil {
+			t.Fatalf("WritePackageJSON: %v", err)
+		}
+
+		stdout, stderr, err := executeCmd(cli.Options{WorkDir: projDir}, "run")
+		if err != nil {
+			t.Fatalf("n1 run failed: %v (stderr: %q)", err, stderr)
+		}
+		if stderr != "" {
+			t.Errorf("expected empty stderr, got %q", stderr)
+		}
+		want := "No scripts defined in package.json.\n"
+		if stdout != want {
+			t.Errorf("n1 run stdout = %q, want %q", stdout, want)
+		}
+	})
+
+	t.Run("0 args outside project returns project.ErrNotFound", func(t *testing.T) {
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		isolateFullCLIEnv(t, n1Home, "http://127.0.0.1:1", "http://127.0.0.1:1")
+
+		emptyDir := t.TempDir()
+		_, _, err := executeCmd(cli.Options{WorkDir: emptyDir}, "run")
+		if err == nil {
+			t.Fatal("expected n1 run outside project to fail, got nil")
+		}
+		if !errors.Is(err, project.ErrNotFound) {
+			t.Errorf("expected error wrapping project.ErrNotFound, got: %v", err)
+		}
+	})
+
+	t.Run("missing script wraps runner.ErrScriptNotFound", func(t *testing.T) {
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		isolateFullCLIEnv(t, n1Home, "http://127.0.0.1:1", "http://127.0.0.1:1")
+
+		projDir := t.TempDir()
+		if err := project.WritePackageJSON(projDir, &project.PackageJSON{
+			Name:    "run-missing-app",
+			Version: "1.0.0",
+			Scripts: map[string]string{
+				"build": "echo ok",
+			},
+		}); err != nil {
+			t.Fatalf("WritePackageJSON: %v", err)
+		}
+
+		_, _, err := executeCmd(cli.Options{WorkDir: projDir}, "run", "missing")
+		if err == nil {
+			t.Fatal("expected n1 run missing to fail, got nil")
+		}
+		if !errors.Is(err, runner.ErrScriptNotFound) {
+			t.Errorf("expected error wrapping runner.ErrScriptNotFound, got: %v", err)
+		}
+	})
+
+	t.Run("passes extra args cleanly with and without double-dash separator and forwards flags like --help", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell script assertions require Unix")
+		}
+
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		isolateFullCLIEnv(t, n1Home, "http://127.0.0.1:1", "http://127.0.0.1:1")
+		seedInstalledNode(t, n1Home, "22.11.0")
+
+		projDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(projDir, ".node-version"), []byte("22.11.0\n"), 0o644); err != nil {
+			t.Fatalf("write .node-version: %v", err)
+		}
+		if err := project.WritePackageJSON(projDir, &project.PackageJSON{
+			Name:    "run-args-app",
+			Version: "1.0.0",
+			Scripts: map[string]string{
+				"build": `sh -c 'printf "NODE=%s\n" "$(node -v)"; for a in "$@"; do printf "ARG=%s\n" "$a"; done' --`,
+			},
+		}); err != nil {
+			t.Fatalf("WritePackageJSON: %v", err)
+		}
+
+		cases := []struct {
+			name    string
+			args    []string
+			wantOut string
+		}{
+			{
+				name:    "with -- separator",
+				args:    []string{"run", "build", "--", "--watch"},
+				wantOut: "NODE=v22.11.0\nARG=--watch\n",
+			},
+			{
+				name:    "without -- separator",
+				args:    []string{"run", "build", "--watch"},
+				wantOut: "NODE=v22.11.0\nARG=--watch\n",
+			},
+			{
+				name:    "multiple args with spaces after --",
+				args:    []string{"run", "build", "--", "--watch", "hello world"},
+				wantOut: "NODE=v22.11.0\nARG=--watch\nARG=hello world\n",
+			},
+			{
+				name:    "forwards --help to script instead of Cobra",
+				args:    []string{"run", "build", "--help"},
+				wantOut: "NODE=v22.11.0\nARG=--help\n",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				stdout, stderr, err := executeCmd(cli.Options{WorkDir: projDir}, tc.args...)
+				if err != nil {
+					t.Fatalf("n1 %v failed: %v (stderr: %q)", tc.args, err, stderr)
+				}
+				if stderr != "" {
+					t.Errorf("expected empty stderr for n1 %v, got %q", tc.args, stderr)
+				}
+				if stdout != tc.wantOut {
+					t.Errorf("n1 %v stdout =\n%q\nwant:\n%q", tc.args, stdout, tc.wantOut)
+				}
+			})
+		}
+	})
+
+	t.Run("non-zero script exit code returns ExitCodeError and ExecuteArgs exits cleanly without Error wrapper", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell script assertions require Unix")
+		}
+
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		isolateFullCLIEnv(t, n1Home, "http://127.0.0.1:1", "http://127.0.0.1:1")
+		seedInstalledNode(t, n1Home, "22.11.0")
+
+		projDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(projDir, ".node-version"), []byte("22.11.0\n"), 0o644); err != nil {
+			t.Fatalf("write .node-version: %v", err)
+		}
+		if err := project.WritePackageJSON(projDir, &project.PackageJSON{
+			Name:    "run-exit-app",
+			Version: "1.0.0",
+			Scripts: map[string]string{
+				"fail":       "printf 'custom-fail-stderr\\n' >&2; exit 42",
+				"silentfail": "exit 7",
+			},
+		}); err != nil {
+			t.Fatalf("WritePackageJSON: %v", err)
+		}
+
+		// 1. Direct Cobra Execute returns *runner.ExitCodeError with exact code 42.
+		_, stderr, err := executeCmd(cli.Options{WorkDir: projDir}, "run", "fail")
+		if err == nil {
+			t.Fatal("expected n1 run fail to return an error, got nil")
+		}
+		var exitErr *runner.ExitCodeError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("expected error matching *runner.ExitCodeError, got %T: %v", err, err)
+		}
+		if exitErr.Code != 42 {
+			t.Errorf("exitErr.Code = %d, want 42", exitErr.Code)
+		}
+		if stderr != "custom-fail-stderr\n" {
+			t.Errorf("stderr = %q, want %q", stderr, "custom-fail-stderr\n")
+		}
+
+		// 2. ExecuteArgs propagates exact exit code WITHOUT printing "Error: exit status N".
+		t.Chdir(projDir)
+
+		_, execErr42, code42 := captureExecuteArgs(t, []string{"run", "fail"})
+		if code42 != 42 {
+			t.Errorf("ExecuteArgs(run fail) = %d, want 42 (stderr: %q)", code42, execErr42)
+		}
+		if execErr42 != "custom-fail-stderr\n" {
+			t.Errorf("ExecuteArgs(run fail) stderr = %q, want %q", execErr42, "custom-fail-stderr\n")
+		}
+		if strings.Contains(execErr42, "Error:") || strings.Contains(execErr42, "exit status") {
+			t.Errorf("expected ExecuteArgs not to print 'Error: exit status N', got %q", execErr42)
+		}
+
+		_, execErr7, code7 := captureExecuteArgs(t, []string{"run", "silentfail"})
+		if code7 != 7 {
+			t.Errorf("ExecuteArgs(run silentfail) = %d, want 7 (stderr: %q)", code7, execErr7)
+		}
+		if execErr7 != "" {
+			t.Errorf("expected empty stderr for ExecuteArgs(run silentfail), got %q", execErr7)
+		}
+
+		// 3. Non-ExitCodeError via ExecuteArgs returns 1 and prints "Error: ...".
+		_, execMissingErr, codeMissing := captureExecuteArgs(t, []string{"run", "missing"})
+		if codeMissing != 1 {
+			t.Errorf("ExecuteArgs(run missing) = %d, want 1", codeMissing)
+		}
+		if !strings.Contains(execMissingErr, "Error:") {
+			t.Errorf("expected ExecuteArgs(run missing) stderr to contain 'Error:', got %q", execMissingErr)
+		}
+
+		// 4. Successful ExecuteArgs returns 0.
+		listOut, listErr, codeList := captureExecuteArgs(t, []string{"run"})
+		if codeList != 0 {
+			t.Errorf("ExecuteArgs(run) = %d, want 0 (stderr: %q)", codeList, listErr)
+		}
+		if !strings.Contains(listOut, "Available scripts:") {
+			t.Errorf("expected ExecuteArgs(run) stdout to contain 'Available scripts:', got %q", listOut)
+		}
+	})
+}
+
+func TestXCommand(t *testing.T) {
+	t.Run("0 args fails arg validation", func(t *testing.T) {
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		isolateFullCLIEnv(t, n1Home, "http://127.0.0.1:1", "http://127.0.0.1:1")
+
+		_, _, err := executeCmd(cli.Options{WorkDir: t.TempDir()}, "x")
+		if err == nil {
+			t.Fatal("expected n1 x with 0 args to fail arg validation, got nil")
+		}
+	})
+
+	t.Run("passes --flag and --help cleanly without Cobra intercepting and executes package binary", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell fake CLI scripts require Unix")
+		}
+
+		reg := newCLIMockNPMRegistry(t, map[string]cliMockPkgEntry{
+			"flag-cli": {
+				DistTags: map[string]string{"latest": "1.0.0"},
+				Versions: map[string]cliMockPkgVersion{
+					"1.0.0": {
+						Version: "1.0.0",
+						Bin:     map[string]string{"flag-cli": "bin/flag-cli"},
+						Files: map[string]string{
+							"bin/flag-cli": fakeCLIShellScript("FLAG_CLI_1.0.0"),
+						},
+					},
+				},
+			},
+			"no-bin-pkg": {
+				DistTags: map[string]string{"latest": "1.0.0"},
+				Versions: map[string]cliMockPkgVersion{
+					"1.0.0": {Version: "1.0.0"},
+				},
+			},
+		})
+
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		isolateFullCLIEnv(t, n1Home, "http://127.0.0.1:1", reg.server.URL)
+		seedInstalledNode(t, n1Home, "22.11.0")
+
+		projDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(projDir, ".node-version"), []byte("22.11.0\n"), 0o644); err != nil {
+			t.Fatalf("write .node-version: %v", err)
+		}
+
+		// Flags after package name must not be parsed by Cobra (SetInterspersed(false)).
+		stdout, stderr, err := executeCmd(cli.Options{WorkDir: projDir}, "x", "flag-cli", "--flag", "arg")
+		if err != nil {
+			t.Fatalf("n1 x flag-cli --flag arg failed: %v (stderr: %q)", err, stderr)
+		}
+		if !strings.Contains(stderr, "Downloading 1 package(s)...") {
+			t.Errorf("expected download progress on stderr for first uncached n1 x run, got %q", stderr)
+		}
+		want := "FLAG_CLI_1.0.0|NODE=v22.11.0|ARGS=--flag arg\n"
+		if stdout != want {
+			t.Errorf("n1 x flag-cli --flag arg stdout = %q, want %q", stdout, want)
+		}
+
+		// --help after package name must also be forwarded to the binary, not intercepted by Cobra.
+		helpOut, helpErr, err := executeCmd(cli.Options{WorkDir: projDir}, "x", "flag-cli", "--help", "--unknown-flag")
+		if err != nil {
+			t.Fatalf("n1 x flag-cli --help --unknown-flag failed: %v (stderr: %q)", err, helpErr)
+		}
+		if helpErr != "" {
+			t.Errorf("expected empty stderr, got %q", helpErr)
+		}
+		wantHelp := "FLAG_CLI_1.0.0|NODE=v22.11.0|ARGS=--help --unknown-flag\n"
+		if helpOut != wantHelp {
+			t.Errorf("n1 x flag-cli --help --unknown-flag stdout = %q, want %q", helpOut, wantHelp)
+		}
+
+		// Non-zero exit code returns *runner.ExitCodeError with exact code.
+		_, exitStderr, err := executeCmd(cli.Options{WorkDir: projDir}, "x", "flag-cli", "--stderr=flag-cli err", "--exit=17")
+		if err == nil {
+			t.Fatal("expected non-zero exit from n1 x flag-cli --exit=17, got nil")
+		}
+		var exitErr *runner.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 17 {
+			t.Errorf("expected *runner.ExitCodeError{Code: 17}, got %T: %v", err, err)
+		}
+		if exitStderr != "flag-cli err\n" {
+			t.Errorf("stderr = %q, want %q", exitStderr, "flag-cli err\n")
+		}
+
+		// Package without any bin returns runner.ErrBinNotFound.
+		_, _, err = executeCmd(cli.Options{WorkDir: projDir}, "x", "no-bin-pkg")
+		if err == nil {
+			t.Fatal("expected n1 x no-bin-pkg to fail, got nil")
+		}
+		if !errors.Is(err, runner.ErrBinNotFound) {
+			t.Errorf("expected error wrapping runner.ErrBinNotFound, got: %v", err)
+		}
+	})
+}
+
+func TestFullMVPBinaryE2E(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fake node and CLI scripts require Unix")
+	}
+
+	binPath := buildN1Binary(t)
+	mirror := newShimMockMirror(t)
+	reg := newCLIMockNPMRegistry(t, map[string]cliMockPkgEntry{
+		"my-cli": {
+			DistTags: map[string]string{"latest": "1.2.0"},
+			Versions: map[string]cliMockPkgVersion{
+				"1.2.0": {
+					Version:      "1.2.0",
+					Dependencies: map[string]string{"my-helper": "^1.0.0"},
+					Bin:          map[string]string{"my-cli": "bin/my-cli"},
+					Files: map[string]string{
+						"bin/my-cli": fakeCLIShellScript("MY_CLI_1.2.0"),
+					},
+				},
+			},
+		},
+		"my-helper": {
+			DistTags: map[string]string{"latest": "1.0.5"},
+			Versions: map[string]cliMockPkgVersion{
+				"1.0.5": {Version: "1.0.5"},
+			},
+		},
+		"ephemeral-cli": {
+			DistTags: map[string]string{"latest": "2.0.0"},
+			Versions: map[string]cliMockPkgVersion{
+				"1.0.0": {
+					Version: "1.0.0",
+					Bin:     map[string]string{"ephemeral-cli": "bin/ephemeral-cli"},
+					Files: map[string]string{
+						"bin/ephemeral-cli": fakeCLIShellScript("EPHEMERAL_CLI_1.0.0"),
+					},
+				},
+				"2.0.0": {
+					Version: "2.0.0",
+					Bin:     map[string]string{"ephemeral-cli": "bin/ephemeral-cli"},
+					Files: map[string]string{
+						"bin/ephemeral-cli": fakeCLIShellScript("EPHEMERAL_CLI_2.0.0"),
+					},
+				},
+			},
+		},
+	})
+
+	n1Home := filepath.Join(t.TempDir(), "mvp-e2e-n1-home")
+	isoHome := t.TempDir()
+	workspaceDir := t.TempDir()
+	const bashShell = "/bin/bash"
+
+	// 1. `n1 setup --no-modify-path` -> initializes N1_HOME and installs node & n1x shims.
+	setupOut, setupErr, setupCode := runBinaryWithEndpoints(
+		t, binPath, workspaceDir, n1Home, isoHome, bashShell, mirror.server.URL, reg.server.URL,
+		"setup", "--no-modify-path",
+	)
+	if setupCode != 0 {
+		t.Fatalf("n1 setup --no-modify-path exit code = %d, want 0 (stderr: %q)", setupCode, setupErr)
+	}
+	if setupErr != "" {
+		t.Errorf("expected empty stderr for n1 setup, got %q", setupErr)
+	}
+	assertN1HomeDirs(t, n1Home)
+	binDir := filepath.Join(n1Home, "bin")
+	assertShimsInstalled(t, binDir, binPath)
+	if !strings.Contains(setupOut, fmt.Sprintf("Installed shims in %s: node, n1x", binDir)) {
+		t.Errorf("expected setup stdout to mention installed shims; got:\n%s", setupOut)
+	}
+
+	nodeShim := filepath.Join(binDir, shimBinaryName("node"))
+	n1xShim := filepath.Join(binDir, shimBinaryName("n1x"))
+
+	// 2. `n1 init my-app` -> creates my-app/package.json.
+	initOut, initErr, initCode := runBinaryWithEndpoints(
+		t, binPath, workspaceDir, n1Home, isoHome, bashShell, mirror.server.URL, reg.server.URL,
+		"init", "my-app",
+	)
+	if initCode != 0 {
+		t.Fatalf("n1 init my-app exit code = %d, want 0 (stderr: %q)", initCode, initErr)
+	}
+	if initErr != "" {
+		t.Errorf("expected empty stderr for n1 init my-app, got %q", initErr)
+	}
+	if !strings.Contains(initOut, "my-app") {
+		t.Errorf("expected init stdout to mention my-app; got:\n%s", initOut)
+	}
+	appDir := filepath.Join(workspaceDir, "my-app")
+	assertDirExists(t, appDir)
+
+	// 3. `n1 use 22.11.0` -> installs Node.js v22.11.0 and writes .node-version.
+	useOut, useErr, useCode := runBinaryWithEndpoints(
+		t, binPath, appDir, n1Home, isoHome, bashShell, mirror.server.URL, reg.server.URL,
+		"use", "22.11.0",
+	)
+	if useCode != 0 {
+		t.Fatalf("n1 use 22.11.0 exit code = %d, want 0 (stderr: %q)", useCode, useErr)
+	}
+	assertDownloadProgressStderr(t, useErr, "22.11.0")
+	if !strings.Contains(useOut, "v22.11.0") {
+		t.Errorf("expected n1 use stdout to mention v22.11.0; got:\n%s", useOut)
+	}
+	rawNV, err := os.ReadFile(filepath.Join(appDir, ".node-version"))
+	if err != nil {
+		t.Fatalf("read .node-version: %v", err)
+	}
+	if string(rawNV) != "22.11.0\n" {
+		t.Errorf(".node-version = %q, want %q", string(rawNV), "22.11.0\n")
+	}
+
+	// 4. `n1 add my-cli` -> updates package.json, n1.lock, node_modules, and .bin/my-cli.
+	addOut, addErr, addCode := runBinaryWithEndpoints(
+		t, binPath, appDir, n1Home, isoHome, bashShell, mirror.server.URL, reg.server.URL,
+		"add", "my-cli",
+	)
+	if addCode != 0 {
+		t.Fatalf("n1 add my-cli exit code = %d, want 0 (stderr: %q)", addCode, addErr)
+	}
+	if !strings.Contains(addOut, "my-cli@^1.2.0") {
+		t.Errorf("expected n1 add stdout to mention my-cli@^1.2.0; got:\n%s", addOut)
+	}
+	assertDirExists(t, filepath.Join(appDir, "node_modules", "my-cli"))
+	assertDirExists(t, filepath.Join(appDir, "node_modules", "my-helper"))
+	if _, err := os.Lstat(filepath.Join(appDir, "node_modules", ".bin", "my-cli")); err != nil {
+		t.Fatalf("expected node_modules/.bin/my-cli to exist: %v", err)
+	}
+
+	// 5. Add package.json scripts calling `my-cli` + `node -v` and a failing script.
+	pkg, err := project.ReadPackageJSON(appDir)
+	if err != nil {
+		t.Fatalf("ReadPackageJSON: %v", err)
+	}
+	pkg.Scripts = map[string]string{
+		"check": `sh -c 'printf "SCRIPT_NODE=%s\n" "$(node -v)"; my-cli "$@"' --`,
+		"fail9": "printf 'script-boom\\n' >&2; exit 9",
+	}
+	if err := project.WritePackageJSON(appDir, pkg); err != nil {
+		t.Fatalf("WritePackageJSON with scripts: %v", err)
+	}
+
+	// Verify `n1 run` lists scripts in sorted order.
+	listRunOut, listRunErr, listRunCode := runBinaryWithEndpoints(
+		t, binPath, appDir, n1Home, isoHome, bashShell, mirror.server.URL, reg.server.URL,
+		"run",
+	)
+	if listRunCode != 0 {
+		t.Fatalf("n1 run exit code = %d, want 0 (stderr: %q)", listRunCode, listRunErr)
+	}
+	if listRunErr != "" {
+		t.Errorf("expected empty stderr for n1 run, got %q", listRunErr)
+	}
+	if !strings.Contains(listRunOut, "Available scripts:\n  check:") || !strings.Contains(listRunOut, "\n  fail9:") {
+		t.Errorf("unexpected n1 run script listing:\n%s", listRunOut)
+	}
+
+	// 6. Run `n1 run check -- --hello` (and `n1 run check --hello`) -> verify output.
+	wantCheckOut := "SCRIPT_NODE=v22.11.0\nMY_CLI_1.2.0|NODE=v22.11.0|ARGS=--hello\n"
+	for _, runArgs := range [][]string{
+		{"run", "check", "--", "--hello"},
+		{"run", "check", "--hello"},
+	} {
+		checkOut, checkErr, checkCode := runBinaryWithEndpoints(
+			t, binPath, appDir, n1Home, isoHome, bashShell, mirror.server.URL, reg.server.URL,
+			runArgs...,
+		)
+		if checkCode != 0 {
+			t.Fatalf("n1 %v exit code = %d, want 0 (stderr: %q)", runArgs, checkCode, checkErr)
+		}
+		if checkErr != "" {
+			t.Errorf("expected empty stderr for n1 %v, got %q", runArgs, checkErr)
+		}
+		if checkOut != wantCheckOut {
+			t.Errorf("n1 %v stdout =\n%q\nwant:\n%q", runArgs, checkOut, wantCheckOut)
+		}
+	}
+
+	// 7. Run `<N1_HOME>/bin/node -v` -> resolves pinned v22.11.0 via node shim.
+	nodeOut, nodeErr, nodeCode := runBinaryWithEndpoints(
+		t, nodeShim, appDir, n1Home, isoHome, bashShell, mirror.server.URL, reg.server.URL,
+		"-v",
+	)
+	if nodeCode != 0 {
+		t.Fatalf("node shim -v exit code = %d, want 0 (stderr: %q)", nodeCode, nodeErr)
+	}
+	if nodeErr != "" {
+		t.Errorf("expected empty stderr for cached node shim -v, got %q", nodeErr)
+	}
+	if nodeOut != "v22.11.0\n" {
+		t.Errorf("node shim -v stdout = %q, want %q", nodeOut, "v22.11.0\n")
+	}
+
+	// 8. Run `<N1_HOME>/bin/n1x my-cli local-arg` -> local node_modules/.bin priority (0 registry hits, no x cache).
+	reg.resetCounts()
+	localXOut, localXErr, localXCode := runBinaryWithEndpoints(
+		t, n1xShim, appDir, n1Home, isoHome, bashShell, mirror.server.URL, reg.server.URL,
+		"my-cli", "local-arg",
+	)
+	if localXCode != 0 {
+		t.Fatalf("n1x my-cli local-arg exit code = %d, want 0 (stderr: %q)", localXCode, localXErr)
+	}
+	if localXErr != "" {
+		t.Errorf("expected empty stderr for n1x my-cli local-arg, got %q", localXErr)
+	}
+	wantLocalXOut := "MY_CLI_1.2.0|NODE=v22.11.0|ARGS=local-arg\n"
+	if localXOut != wantLocalXOut {
+		t.Errorf("n1x my-cli local-arg stdout = %q, want %q", localXOut, wantLocalXOut)
+	}
+	if reg.metaHits.Load() != 0 || reg.tarballHits.Load() != 0 {
+		t.Errorf("expected 0 registry hits for local bin priority, got meta=%d tarball=%d", reg.metaHits.Load(), reg.tarballHits.Load())
+	}
+	if _, statErr := os.Stat(filepath.Join(n1Home, "cache", "x", "my-cli@1.2.0")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("expected local bin execution not to create x cache for my-cli@1.2.0, stat err: %v", statErr)
+	}
+
+	// 9. Run `<N1_HOME>/bin/n1x ephemeral-cli@1.0.0 remote-arg` -> ephemeral cache execution of pinned 1.0.0 (not latest 2.0.0).
+	reg.resetCounts()
+	ephOut, ephErr, ephCode := runBinaryWithEndpoints(
+		t, n1xShim, appDir, n1Home, isoHome, bashShell, mirror.server.URL, reg.server.URL,
+		"ephemeral-cli@1.0.0", "remote-arg",
+	)
+	if ephCode != 0 {
+		t.Fatalf("n1x ephemeral-cli@1.0.0 remote-arg exit code = %d, want 0 (stderr: %q)", ephCode, ephErr)
+	}
+	if !strings.Contains(ephErr, "Downloading 1 package(s)...") {
+		t.Errorf("expected download progress on stderr for first uncached n1x ephemeral-cli@1.0.0, got %q", ephErr)
+	}
+	wantEphOut := "EPHEMERAL_CLI_1.0.0|NODE=v22.11.0|ARGS=remote-arg\n"
+	if ephOut != wantEphOut {
+		t.Errorf("n1x ephemeral-cli@1.0.0 stdout = %q, want %q", ephOut, wantEphOut)
+	}
+	readyMarker := filepath.Join(n1Home, "cache", "x", "ephemeral-cli@1.0.0", ".n1x-ready")
+	if _, err := os.Stat(readyMarker); err != nil {
+		t.Errorf("expected ephemeral x cache ready marker %s to exist: %v", readyMarker, err)
+	}
+
+	// Second ephemeral execution reuses cached environment with 0 tarball hits.
+	reg.resetCounts()
+	ephCachedOut, ephCachedErr, ephCachedCode := runBinaryWithEndpoints(
+		t, n1xShim, appDir, n1Home, isoHome, bashShell, mirror.server.URL, reg.server.URL,
+		"ephemeral-cli@1.0.0", "--flag", "cached-arg",
+	)
+	if ephCachedCode != 0 {
+		t.Fatalf("cached n1x ephemeral-cli@1.0.0 exit code = %d, want 0 (stderr: %q)", ephCachedCode, ephCachedErr)
+	}
+	if ephCachedErr != "" {
+		t.Errorf("expected empty stderr for cached n1x ephemeral-cli@1.0.0, got %q", ephCachedErr)
+	}
+	wantEphCachedOut := "EPHEMERAL_CLI_1.0.0|NODE=v22.11.0|ARGS=--flag cached-arg\n"
+	if ephCachedOut != wantEphCachedOut {
+		t.Errorf("cached n1x ephemeral-cli@1.0.0 stdout = %q, want %q", ephCachedOut, wantEphCachedOut)
+	}
+	if hits := reg.tarballHits.Load(); hits != 0 {
+		t.Errorf("expected 0 tarball HTTP hits on cached ephemeral-cli@1.0.0 run, got %d", hits)
+	}
+
+	// 10. Non-zero exit code passthrough (exit 9) with clean stderr across `n1 run` and `n1x` (local + ephemeral).
+	_, runFailErr, runFailCode := runBinaryWithEndpoints(
+		t, binPath, appDir, n1Home, isoHome, bashShell, mirror.server.URL, reg.server.URL,
+		"run", "fail9",
+	)
+	if runFailCode != 9 {
+		t.Fatalf("n1 run fail9 exit code = %d, want 9 (stderr: %q)", runFailCode, runFailErr)
+	}
+	if runFailErr != "script-boom\n" {
+		t.Errorf("n1 run fail9 stderr = %q, want %q", runFailErr, "script-boom\n")
+	}
+	if strings.Contains(runFailErr, "Error:") || strings.Contains(runFailErr, "exit status") {
+		t.Errorf("expected clean stderr without Error/exit status wrapper for n1 run fail9, got %q", runFailErr)
+	}
+
+	_, xSilentErr, xSilentCode := runBinaryWithEndpoints(
+		t, n1xShim, appDir, n1Home, isoHome, bashShell, mirror.server.URL, reg.server.URL,
+		"my-cli", "--exit=9",
+	)
+	if xSilentCode != 9 {
+		t.Fatalf("n1x my-cli --exit=9 exit code = %d, want 9 (stderr: %q)", xSilentCode, xSilentErr)
+	}
+	if xSilentErr != "" {
+		t.Errorf("expected completely empty stderr for silent exit 9 via n1x, got %q", xSilentErr)
+	}
+
+	_, xEphFailErr, xEphFailCode := runBinaryWithEndpoints(
+		t, n1xShim, appDir, n1Home, isoHome, bashShell, mirror.server.URL, reg.server.URL,
+		"ephemeral-cli@1.0.0", "--stderr=ephemeral-boom", "--exit=9",
+	)
+	if xEphFailCode != 9 {
+		t.Fatalf("n1x ephemeral-cli@1.0.0 --exit=9 exit code = %d, want 9 (stderr: %q)", xEphFailCode, xEphFailErr)
+	}
+	if xEphFailErr != "ephemeral-boom\n" {
+		t.Errorf("n1x ephemeral-cli@1.0.0 --exit=9 stderr = %q, want %q", xEphFailErr, "ephemeral-boom\n")
+	}
+	if strings.Contains(xEphFailErr, "Error:") || strings.Contains(xEphFailErr, "exit status") {
+		t.Errorf("expected clean stderr without Error/exit status wrapper for n1x ephemeral-cli@1.0.0, got %q", xEphFailErr)
 	}
 }

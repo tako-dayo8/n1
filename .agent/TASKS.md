@@ -17,7 +17,7 @@
 
 ## 未着手 (Todo)
 
-- [ ] Step 5: Task Runner & `n1x`（`n1 run`, `n1x` / `n1 x`）および全体 E2E テスト・クロスコンパイル検証
+- （Phase 1 MVP 完了。Phase 2 以降の候補: `optionalDependencies` OS/CPU フィルタ、`StrictLinker` (pnpm 型)、Workspaces、`.npmrc` 認証、ライフサイクルスクリプト明示実行など）
 
 ## 完了 (Done)
 
@@ -34,3 +34,4 @@
 - [x] UX・品質改善: `index.json` プレリリース調査とデフォルト除外、Node.js ダウンロード進捗バー（TTY/非TTY `stderr` 出力）、`n1 node install <version...>` 複数バージョン指定対応 (2026-12-08)
 - [x] エージェントワークフロー改善: 作業着手前の `.agent/TASKS.md` 進行中登録＆チェックポイント更新ルール（中断・再開対策）を整備 (2026-12-08)
 - [x] Step 4: パッケージ管理コア（`lockfile` / `registry` / `store` / `linker` / `resolver` / `pkgmgr` / `n1 add`, `install`, `remove`）の実装・独立テスト・統合ゲート・Docker 実 npm レジストリ疎通完了 (2026-12-08)
+- [x] Step 5: Task Runner & `n1x`（`internal/runner`、`n1 run`、`n1 x` / `n1x`、スタブ撤去、全12パッケージ統合ゲート、Docker フル MVP 実環境 E2E 完了 — **Phase 1 MVP 全工程完了**） (2026-12-08)

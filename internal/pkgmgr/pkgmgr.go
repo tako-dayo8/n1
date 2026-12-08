@@ -407,6 +407,19 @@ func (m *Manager) Remove(ctx context.Context, startDir string, names []string) (
 	}, nil
 }
 
+// EnsurePackages ensures all packages in pkgs are present in the local package
+// store, downloading and extracting any missing tarballs in parallel.
+func (m *Manager) EnsurePackages(ctx context.Context, pkgs []lockfile.Package) (int, error) {
+	ctx, reg, st, _, conc, err := m.prepare(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if err := m.Config.EnsureDirs(); err != nil {
+		return 0, err
+	}
+	return m.downloadMissing(ctx, reg, st, conc, pkgs)
+}
+
 func (m *Manager) prepare(ctx context.Context) (context.Context, *registry.Client, *store.Store, linker.Linker, int, error) {
 	if m == nil {
 		return nil, nil, nil, nil, 0, errors.New("package manager is nil")
