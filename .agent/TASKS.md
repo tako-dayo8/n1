@@ -17,7 +17,19 @@
 
 ## 未着手 (Todo)
 
-- （Phase 1 MVP 完了。Phase 2 以降の候補: `optionalDependencies` OS/CPU フィルタ、`StrictLinker` (pnpm 型)、Workspaces、`.npmrc` 認証、ライフサイクルスクリプト明示実行など）
+- [ ] **CI/CD Phase 1 構築（GitHub Actions CI/CD＋ワンライナーインストーラ配布）**（設計書: `.agent/docs/CI_CD.md`）
+  - [ ] CI ワークフロー・品質設定の実装（`.github/workflows/ci.yml`, `.golangci.yml`, `.github/dependabot.yml`）
+    - `go vet` / `golangci-lint` / `govulncheck` / `go mod tidy` 整合 / `shellcheck`
+    - 3 OS（Linux / macOS / Windows）実テスト（`go test -race -count=1 -cover ./...`）
+    - 6 ターゲットクロスコンパイル確認＆モック配信によるインストーラ E2E テスト
+  - [ ] CD リリースワークフローの実装（`.github/workflows/release.yml`）
+    - `v*.*.*` タグ push → 6 ターゲット静的ビルド（`internal/cli.Version` 埋め込み）→ `.tar.gz` / `.zip` + `SHA256SUMS.txt` + `install.sh` / `install.ps1` を GitHub Releases へ自動公開＋SLSA Provenance 付与
+  - [ ] ワンライナーインストーラの実装（`scripts/install.sh`, `scripts/install.ps1`）
+    - OS/Arch 自動判定・`/releases/latest` リダイレクトによるバージョン解決・SHA-256 検証・アトミック配置・`n1 setup` 委譲
+  - [ ] README 更新（`README.md`, `README_JA.md` のインストール手順先頭にワンライナー導入を追加）
+  - [ ] 検証・統合ゲート通過（`go vet` / テスト / クロスビルド / `install.sh` ローカルモック E2E）
+- [ ] **CI/CD Phase 2（将来拡張候補）**: GHCR Docker イメージ公開、Docker 実環境 E2E ワークフロー（`e2e.yml`）、Homebrew Tap / Scoop / Winget 配布
+- [ ] **本体 Phase 2（将来拡張候補）**: `optionalDependencies` OS/CPU フィルタ、`StrictLinker` (pnpm 型)、Workspaces、`.npmrc` 認証、ライフサイクルスクリプト明示実行など
 
 ## 完了 (Done)
 
@@ -36,3 +48,4 @@
 - [x] Step 4: パッケージ管理コア（`lockfile` / `registry` / `store` / `linker` / `resolver` / `pkgmgr` / `n1 add`, `install`, `remove`）の実装・独立テスト・統合ゲート・Docker 実 npm レジストリ疎通完了 (2026-12-08)
 - [x] Step 5: Task Runner & `n1x`（`internal/runner`、`n1 run`、`n1 x` / `n1x`、スタブ撤去、全12パッケージ統合ゲート、Docker フル MVP 実環境 E2E 完了 — **Phase 1 MVP 全工程完了**） (2026-12-08)
 - [x] ドキュメント・ライセンス整備: 英語版 `README.md`・日本語版 `README_JA.md`（相互リンク付き）および `LICENSE`（Mozilla Public License 2.0）の作成・レビュー反映・コミット＆プッシュ (2026-12-08)
+- [x] CI/CD Phase 1 設計仕様書（`.agent/docs/CI_CD.md`）策定およびタスク・メモリ整理 (2026-12-08)

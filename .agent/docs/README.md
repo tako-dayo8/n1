@@ -6,6 +6,7 @@
 
 | ファイル | 概要 |
 | :--- | :--- |
+| [CI_CD.md](./CI_CD.md) | CI/CD・GitHub Releases・ワンライナーインストーラ（`install.sh` / `install.ps1`）の設計仕様書（Phase 1＋Phase 2 拡張候補） |
 | [coding-workflow.md](./coding-workflow.md) | コーディング時のマルチエージェント開発体制（コーダー・レビュアー・テスター・マネージャー）の詳細プロトコル |
 | [SPEC.md](./SPEC.md) | `n1` / `n1x` の Phase 1 (MVP) 要件定義・データ構造・アーキテクチャ・実装マイルストーン仕様書 |
 
