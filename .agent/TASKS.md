@@ -41,3 +41,4 @@
 - [x] CI/CD Phase 1 設計仕様書（`.agent/docs/CI_CD.md`）策定およびタスク・メモリ整理 (2026-12-08)
 - [x] CI/CD Phase 1 実装（`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `.golangci.yml`, `.github/dependabot.yml`, `scripts/install.sh`, `scripts/install.ps1`, `README.md`, `README_JA.md`）を `/swarm` 並列実装・1対1レビュー・独立テスト・統合ゲートまで完了 (2026-12-08)
 - [x] 初回 CI 失敗修正（`golangci-lint` `v2.15.0` 化・`.golangci.yml` 調整・`linker` `slices.Concat` & `os.SameFile` Windows 対応・テストモック `httptest.NewUnstartedServer` `-race` 修正・Windows `installer-test` の `$LASTEXITCODE` リセット）を実装・Docker ローカル検証通過 (2026-12-08)
+- [x] Windows `DefaultPackageName` 修正（`internal/project/project.go`: `.` / `..` 以外のパスで Windows `GetFullPathNameW` による末尾ドット自動除去を回避） (2026-12-08)
