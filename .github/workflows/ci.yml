@@ -1,0 +1,400 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lint:
+    name: Lint & Security
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2
+
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+      - name: Verify go.mod and go.sum are tidy
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
+      - name: Lint installer shell script
+        run: |
+          sh -n scripts/install.sh
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          fi
+          shellcheck scripts/install.sh
+
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Run tests with race detector
+        run: go test -race -count=1 -cover ./...
+
+  build:
+    name: Cross-Compile (6 Targets)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build all release targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in \
+            linux/amd64 \
+            linux/arm64 \
+            darwin/amd64 \
+            darwin/arm64 \
+            windows/amd64 \
+            windows/arm64
+          do
+            goos="${target%/*}"
+            goarch="${target#*/}"
+            ext=""
+            if [ "${goos}" = "windows" ]; then
+              ext=".exe"
+            fi
+            out="dist/n1_${goos}_${goarch}${ext}"
+            echo "Building ${goos}/${goarch} -> ${out}"
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+              go build -trimpath \
+              -ldflags="-s -w -X github.com/tako-dayo8/n1/internal/cli.Version=0.1.0-ci" \
+              -o "${out}" ./cmd/n1
+          done
+          ls -lh dist/
+
+  installer-test:
+    name: Installer Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Test Unix installer (install.sh)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          GOOS_VAL="$(go env GOOS)"
+          GOARCH_VAL="$(go env GOARCH)"
+          VERSION="0.1.0"
+          TAG="v${VERSION}"
+          ARCHIVE_NAME="n1_${VERSION}_${GOOS_VAL}_${GOARCH_VAL}.tar.gz"
+
+          WORK_DIR="$(mktemp -d "${RUNNER_TEMP}/n1-installer-test.XXXXXX")"
+          STAGE_DIR="${WORK_DIR}/stage"
+          SERVE_DIR="${WORK_DIR}/serve"
+          RELEASE_DIR="${SERVE_DIR}/download/${TAG}"
+          ADDR_FILE="${WORK_DIR}/server.addr"
+          SERVER_PID=""
+
+          cleanup() {
+            if [ -n "${SERVER_PID}" ]; then
+              kill "${SERVER_PID}" 2>/dev/null || true
+              wait "${SERVER_PID}" 2>/dev/null || true
+            fi
+            rm -rf "${WORK_DIR}"
+          }
+          trap cleanup EXIT
+
+          mkdir -p "${STAGE_DIR}" "${RELEASE_DIR}"
+
+          # Build n1 binary with version 0.1.0 and package Unix tar.gz archive.
+          CGO_ENABLED=0 go build -trimpath \
+            -ldflags="-s -w -X github.com/tako-dayo8/n1/internal/cli.Version=${VERSION}" \
+            -o "${STAGE_DIR}/n1" ./cmd/n1
+          cp LICENSE README.md "${STAGE_DIR}/"
+          tar -czf "${RELEASE_DIR}/${ARCHIVE_NAME}" -C "${STAGE_DIR}" n1 LICENSE README.md
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "${RELEASE_DIR}" && sha256sum "${ARCHIVE_NAME}" > SHA256SUMS.txt)
+          else
+            (cd "${RELEASE_DIR}" && shasum -a 256 "${ARCHIVE_NAME}" > SHA256SUMS.txt)
+          fi
+
+          # Build and launch local mock release HTTP server on an ephemeral localhost port.
+          cat <<'EOF' > "${WORK_DIR}/mockserver.go"
+          package main
+
+          import (
+          	"net"
+          	"net/http"
+          	"os"
+          )
+
+          func main() {
+          	ln, err := net.Listen("tcp", "127.0.0.1:0")
+          	if err != nil {
+          		panic(err)
+          	}
+          	tmp := os.Args[2] + ".tmp"
+          	if err := os.WriteFile(tmp, []byte(ln.Addr().String()), 0o644); err != nil {
+          		panic(err)
+          	}
+          	if err := os.Rename(tmp, os.Args[2]); err != nil {
+          		panic(err)
+          	}
+          	if err := http.Serve(ln, http.FileServer(http.Dir(os.Args[1]))); err != nil {
+          		panic(err)
+          	}
+          }
+          EOF
+          go build -o "${WORK_DIR}/mockserver" "${WORK_DIR}/mockserver.go"
+          "${WORK_DIR}/mockserver" "${SERVE_DIR}" "${ADDR_FILE}" &
+          SERVER_PID=$!
+
+          for _ in $(seq 1 50); do
+            if [ -s "${ADDR_FILE}" ]; then
+              break
+            fi
+            sleep 0.1
+          done
+          if [ ! -s "${ADDR_FILE}" ]; then
+            echo "ERROR: mock release HTTP server failed to start" >&2
+            exit 1
+          fi
+          BASE_URL="http://$(cat "${ADDR_FILE}")"
+
+          # 1. Normal installation test.
+          N1_HOME_OK="${WORK_DIR}/n1-home-ok"
+          N1_RELEASE_BASE_URL="${BASE_URL}" \
+          N1_VERSION="${TAG}" \
+          N1_HOME="${N1_HOME_OK}" \
+          N1_NO_MODIFY_PATH=1 \
+            sh scripts/install.sh
+
+          test -x "${N1_HOME_OK}/bin/n1"
+          VERSION_OUT="$("${N1_HOME_OK}/bin/n1" --version)"
+          echo "Installed n1 version: ${VERSION_OUT}"
+          if [ "${VERSION_OUT}" != "n1 version ${VERSION}" ]; then
+            echo "ERROR: expected 'n1 version ${VERSION}', got '${VERSION_OUT}'" >&2
+            exit 1
+          fi
+          test -x "${N1_HOME_OK}/bin/node"
+          test -x "${N1_HOME_OK}/bin/n1x"
+
+          # 2. Tampered SHA256SUMS.txt failure test.
+          printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "${ARCHIVE_NAME}" > "${RELEASE_DIR}/SHA256SUMS.txt"
+          N1_HOME_BAD="${WORK_DIR}/n1-home-bad"
+          if N1_RELEASE_BASE_URL="${BASE_URL}" \
+             N1_VERSION="${TAG}" \
+             N1_HOME="${N1_HOME_BAD}" \
+             N1_NO_MODIFY_PATH=1 \
+             sh scripts/install.sh; then
+            echo "ERROR: install.sh unexpectedly succeeded with tampered SHA256SUMS.txt" >&2
+            exit 1
+          fi
+          if [ -e "${N1_HOME_BAD}/bin/n1" ]; then
+            echo "ERROR: n1 binary should not be installed after checksum failure" >&2
+            exit 1
+          fi
+
+      - name: Test Windows installer (install.ps1)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          $goos = (go env GOOS).Trim()
+          $goarch = (go env GOARCH).Trim()
+          $version = "0.1.0"
+          $tag = "v$version"
+          $archiveName = "n1_${version}_${goos}_${goarch}.zip"
+
+          $workDir = Join-Path $env:RUNNER_TEMP ("n1-installer-test-" + [Guid]::NewGuid().ToString("N"))
+          $stageDir = Join-Path $workDir "stage"
+          $serveDir = Join-Path $workDir "serve"
+          $releaseDir = Join-Path $serveDir "download\$tag"
+          $addrFile = Join-Path $workDir "server.addr"
+          $serverProc = $null
+
+          try {
+            New-Item -ItemType Directory -Force -Path $stageDir, $releaseDir | Out-Null
+
+            # Build n1.exe with version 0.1.0 and package Windows zip archive.
+            $env:CGO_ENABLED = "0"
+            & go build -trimpath `
+              "-ldflags=-s -w -X github.com/tako-dayo8/n1/internal/cli.Version=$version" `
+              -o (Join-Path $stageDir "n1.exe") ./cmd/n1
+            if ($LASTEXITCODE -ne 0) {
+              throw "go build failed with exit code $LASTEXITCODE"
+            }
+
+            Copy-Item -Path "LICENSE", "README.md" -Destination $stageDir
+            $archivePath = Join-Path $releaseDir $archiveName
+            Compress-Archive -Path `
+              (Join-Path $stageDir "n1.exe"), `
+              (Join-Path $stageDir "LICENSE"), `
+              (Join-Path $stageDir "README.md") `
+              -DestinationPath $archivePath -Force
+
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
+            $sumsPath = Join-Path $releaseDir "SHA256SUMS.txt"
+            [System.IO.File]::WriteAllText($sumsPath, "$hash  $archiveName`n", [System.Text.UTF8Encoding]::new($false))
+
+            # Build and launch local mock release HTTP server on an ephemeral localhost port.
+            $serverSrc = @'
+          package main
+
+          import (
+          	"net"
+          	"net/http"
+          	"os"
+          )
+
+          func main() {
+          	ln, err := net.Listen("tcp", "127.0.0.1:0")
+          	if err != nil {
+          		panic(err)
+          	}
+          	tmp := os.Args[2] + ".tmp"
+          	if err := os.WriteFile(tmp, []byte(ln.Addr().String()), 0o644); err != nil {
+          		panic(err)
+          	}
+          	if err := os.Rename(tmp, os.Args[2]); err != nil {
+          		panic(err)
+          	}
+          	if err := http.Serve(ln, http.FileServer(http.Dir(os.Args[1]))); err != nil {
+          		panic(err)
+          	}
+          }
+          '@
+            $serverGo = Join-Path $workDir "mockserver.go"
+            $serverExe = Join-Path $workDir "mockserver.exe"
+            [System.IO.File]::WriteAllText($serverGo, $serverSrc, [System.Text.UTF8Encoding]::new($false))
+            & go build -o $serverExe $serverGo
+            if ($LASTEXITCODE -ne 0) {
+              throw "failed to build mock release server"
+            }
+
+            $serverProc = Start-Process -FilePath $serverExe -ArgumentList @("`"$serveDir`"", "`"$addrFile`"") -PassThru -NoNewWindow
+            for ($i = 0; $i -lt 50; $i++) {
+              if (Test-Path $addrFile) {
+                break
+              }
+              Start-Sleep -Milliseconds 100
+            }
+            if (-not (Test-Path $addrFile)) {
+              throw "mock release HTTP server failed to start"
+            }
+            $baseUrl = "http://" + ([System.IO.File]::ReadAllText($addrFile).Trim())
+
+            # 1. Normal installation test.
+            $n1HomeOk = Join-Path $workDir "n1-home-ok"
+            $env:N1_RELEASE_BASE_URL = $baseUrl
+            $env:N1_VERSION = $tag
+            $env:N1_HOME = $n1HomeOk
+            $env:N1_NO_MODIFY_PATH = "1"
+
+            & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1
+            if ($LASTEXITCODE -ne 0) {
+              throw "install.ps1 failed with exit code $LASTEXITCODE"
+            }
+
+            $n1Exe = Join-Path $n1HomeOk "bin\n1.exe"
+            if (-not (Test-Path $n1Exe)) {
+              throw "expected binary not found at $n1Exe"
+            }
+            $versionOut = (& $n1Exe --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) {
+              throw "n1.exe --version failed with exit code $LASTEXITCODE"
+            }
+            Write-Host "Installed n1 version: $versionOut"
+            if ($versionOut -ne "n1 version $version") {
+              throw "expected 'n1 version $version', got '$versionOut'"
+            }
+            if (-not (Test-Path (Join-Path $n1HomeOk "bin\node.exe"))) {
+              throw "expected node.exe shim not found"
+            }
+            if (-not (Test-Path (Join-Path $n1HomeOk "bin\n1x.exe"))) {
+              throw "expected n1x.exe shim not found"
+            }
+
+            # 2. Tampered SHA256SUMS.txt failure test.
+            $tamperedHash = "0" * 64
+            [System.IO.File]::WriteAllText($sumsPath, "$tamperedHash  $archiveName`n", [System.Text.UTF8Encoding]::new($false))
+            $n1HomeBad = Join-Path $workDir "n1-home-bad"
+            $env:N1_HOME = $n1HomeBad
+
+            & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1
+            if ($LASTEXITCODE -eq 0) {
+              throw "install.ps1 unexpectedly succeeded with tampered SHA256SUMS.txt"
+            }
+            if (Test-Path (Join-Path $n1HomeBad "bin\n1.exe")) {
+              throw "n1.exe should not be installed after checksum failure"
+            }
+          } finally {
+            if ($null -ne $serverProc -and -not $serverProc.HasExited) {
+              Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path $workDir) {
+              Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
