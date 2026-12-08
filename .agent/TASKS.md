@@ -17,7 +17,6 @@
 
 ## 未着手 (Todo)
 
-- [ ] **CI/CD Phase 1 初回タグリリース稼働確認**: 初回タグ（例: `v0.1.0-rc.1` または `v0.1.0`）プッシュ時に `release.yml`（6 ターゲット配布・`SHA256SUMS.txt`・`install.sh`/`install.ps1`・SLSA Provenance）が完走することを確認
 - [ ] **CI/CD Phase 2（将来拡張候補）**: GHCR Docker イメージ公開、Docker 実環境 E2E ワークフロー（`e2e.yml`）、Homebrew Tap / Scoop / Winget 配布
 - [ ] **本体 Phase 2（将来拡張候補）**: `optionalDependencies` OS/CPU フィルタ、`StrictLinker` (pnpm 型)、Workspaces、`.npmrc` 認証、ライフサイクルスクリプト明示実行など
 
@@ -43,3 +42,4 @@
 - [x] 初回 CI 失敗修正（`golangci-lint` `v2.15.0` 化・`.golangci.yml` 調整・`linker` `slices.Concat` & `os.SameFile` Windows 対応・テストモック `httptest.NewUnstartedServer` `-race` 修正・Windows `installer-test` の `$LASTEXITCODE` リセット）を実装・Docker ローカル検証通過 (2026-12-08)
 - [x] Windows `DefaultPackageName` 修正（`internal/project/project.go`: `.` / `..` 以外のパスで Windows `GetFullPathNameW` による末尾ドット自動除去を回避） (2026-12-08)
 - [x] GitHub Actions `ci.yml` 初回全ジョブ（`Lint & Security`・3 OS `-race` `Test`・6 ターゲット `Cross-Compile`・3 OS `Installer Test`）グリーン確認完了 (2026-12-08)
+- [x] GitHub Actions `release.yml` 初回稼働確認（`v0.1.0-rc.1` プレリリース公開・実環境ワンライナーインストール疎通確認、および初回正式リリース `v0.1.0` タグ公開完了 — **CI/CD Phase 1 全工程完了**） (2026-12-08)
