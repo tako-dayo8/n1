@@ -1,5 +1,9 @@
 # n1
 
+[![Release](https://img.shields.io/github/v/release/tako-dayo8/n1)](https://github.com/tako-dayo8/n1/releases/latest)
+[![CI](https://github.com/tako-dayo8/n1/actions/workflows/ci.yml/badge.svg)](https://github.com/tako-dayo8/n1/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/tako-dayo8/n1)](./LICENSE)
+
 [English](./README.md) | [日本語](./README_JA.md)
 
 An all-in-one, `uv` / `uvx`-inspired CLI that unifies Node.js runtime management (`nvm` / `fnm`) and package management (`npm` / `pnpm`) into a single fast static binary.
@@ -42,7 +46,7 @@ Customize the installation by setting environment variables before running the i
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `N1_VERSION` | `latest` | Version to install (e.g. `latest`, `v0.1.0`, or `0.1.0`) |
+| `N1_VERSION` | `latest` | Version to install (e.g. `latest`, `v0.2.0`, or `0.2.0`) |
 | `N1_HOME` | `~/.n1` (Windows: `%USERPROFILE%\.n1`) | Installation root directory (binary is placed in `<N1_HOME>/bin/`) |
 | `N1_NO_MODIFY_PATH` | unset (`0`) | Set to `1` or `true` to run `n1 setup --no-modify-path` and skip automatic shell profile edits |
 
@@ -50,12 +54,12 @@ Example (install a specific version without modifying shell profiles):
 
 ```bash
 # macOS / Linux / WSL2
-curl -LsSf https://github.com/tako-dayo8/n1/releases/latest/download/install.sh | N1_VERSION=v0.1.0 N1_NO_MODIFY_PATH=1 sh
+curl -LsSf https://github.com/tako-dayo8/n1/releases/latest/download/install.sh | N1_VERSION=v0.2.0 N1_NO_MODIFY_PATH=1 sh
 ```
 
 ```powershell
 # Windows (PowerShell)
-$env:N1_VERSION = "v0.1.0"
+$env:N1_VERSION = "v0.2.0"
 $env:N1_NO_MODIFY_PATH = "1"
 powershell -ExecutionPolicy ByPass -c "irm https://github.com/tako-dayo8/n1/releases/latest/download/install.ps1 | iex"
 ```

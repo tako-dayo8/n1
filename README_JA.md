@@ -1,5 +1,9 @@
 # n1
 
+[![Release](https://img.shields.io/github/v/release/tako-dayo8/n1)](https://github.com/tako-dayo8/n1/releases/latest)
+[![CI](https://github.com/tako-dayo8/n1/actions/workflows/ci.yml/badge.svg)](https://github.com/tako-dayo8/n1/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/tako-dayo8/n1)](./LICENSE)
+
 [English](./README.md) | [日本語](./README_JA.md)
 
 Node.js のランタイム管理（nvm / fnm）とパッケージ管理（npm / pnpm）を単一バイナリに統合した、`uv` / `uvx` ライクな高速オールインワン CLI です。
@@ -42,7 +46,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://github.com/tako-dayo8/n1/rele
 
 | 環境変数 | デフォルト | 用途 |
 | :--- | :--- | :--- |
-| `N1_VERSION` | `latest` | インストールするバージョン（例: `latest`, `v0.1.0`, `0.1.0`） |
+| `N1_VERSION` | `latest` | インストールするバージョン（例: `latest`, `v0.2.0`, `0.2.0`） |
 | `N1_HOME` | `~/.n1`（Windows: `%USERPROFILE%\.n1`） | インストール先ルートディレクトリ（バイナリは `<N1_HOME>/bin/` に配置） |
 | `N1_NO_MODIFY_PATH` | 未設定（`0`） | `1` または `true` を指定すると `n1 setup --no-modify-path` を実行し、シェル設定の自動変更を抑止 |
 
@@ -50,12 +54,12 @@ powershell -ExecutionPolicy ByPass -c "irm https://github.com/tako-dayo8/n1/rele
 
 ```bash
 # macOS / Linux / WSL2
-curl -LsSf https://github.com/tako-dayo8/n1/releases/latest/download/install.sh | N1_VERSION=v0.1.0 N1_NO_MODIFY_PATH=1 sh
+curl -LsSf https://github.com/tako-dayo8/n1/releases/latest/download/install.sh | N1_VERSION=v0.2.0 N1_NO_MODIFY_PATH=1 sh
 ```
 
 ```powershell
 # Windows (PowerShell)
-$env:N1_VERSION = "v0.1.0"
+$env:N1_VERSION = "v0.2.0"
 $env:N1_NO_MODIFY_PATH = "1"
 powershell -ExecutionPolicy ByPass -c "irm https://github.com/tako-dayo8/n1/releases/latest/download/install.ps1 | iex"
 ```
