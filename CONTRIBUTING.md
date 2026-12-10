@@ -69,14 +69,16 @@ internal/
 ├── cli/            # Cobra commands, flags, and user-facing output
 ├── config/         # N1_HOME layout, environment variables, shell PATH setup
 ├── project/        # package.json I/O and project root discovery
-├── toolchain/      # Node.js index cache, SemVer/LTS resolution, SHA-256 & extraction
+├── toolchain/      # Node.js index cache, SemVer/LTS resolution, SHA-256, extraction & uninstall
 ├── shim/           # Transparent node shim (syscall.Exec on Unix, child process on Windows)
 ├── registry/       # npm abbreviated metadata (ETag cache) and tarball download with SRI checks
 ├── lockfile/       # Deterministic TOML n1.lock reader/writer
 ├── store/          # Content-addressed global package store (~/.n1/cache/store)
-├── linker/         # node_modules materialization (Linker interface; HoistedLinker in Phase 1)
+├── linker/         # node_modules materialization (Linker interface; currently HoistedLinker)
 ├── resolver/       # Dependency graph resolution
 ├── pkgmgr/         # High-level add / install / remove orchestration
+├── globalpkg/      # Isolated global package management (~/.n1/global/packages, packages.toml)
+├── selfupdate/     # Self-upgrade via GitHub Releases with SHA-256 verification and shim sync
 └── runner/         # n1 run script execution and n1x / n1 x ephemeral execution
 scripts/            # One-liner installers (install.sh, install.ps1)
 ```
@@ -124,7 +126,7 @@ From `v0.1.0` onward, feature development and bug fixes follow a fork-and-PR wor
 - `ci: update golangci-lint to v2.15.0`
 - `deps: bump cobra to v1.10.2`
 
-**Common scopes**: `cli`, `config`, `project`, `toolchain`, `shim`, `registry`, `lockfile`, `store`, `linker`, `resolver`, `pkgmgr`, `runner`, `installer`, `ci`, `docs`, `deps`, `git`.
+**Common scopes**: `cli`, `config`, `project`, `toolchain`, `shim`, `registry`, `lockfile`, `store`, `linker`, `resolver`, `pkgmgr`, `globalpkg`, `selfupdate`, `runner`, `installer`, `ci`, `docs`, `deps`, `git`.
 
 ---
 
