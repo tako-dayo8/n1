@@ -19,9 +19,9 @@ func newNodeUseCmd(opts Options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "use <version>",
 		Short: "Install and switch to a Node.js version",
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runNodeUse(cmd, opts, args[0], global)
+			return runNodeUse(cmd, opts, args, global)
 		},
 	}
 
@@ -35,12 +35,12 @@ func newUseCmd(opts Options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "use <version>",
 		Short: `Install and switch to a Node.js version (deprecated: use "n1 node use")`,
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, err := fmt.Fprintln(cmd.ErrOrStderr(), deprecatedUseWarning); err != nil {
 				return err
 			}
-			return runNodeUse(cmd, opts, args[0], global)
+			return runNodeUse(cmd, opts, args, global)
 		},
 	}
 
@@ -48,10 +48,17 @@ func newUseCmd(opts Options) *cobra.Command {
 	return cmd
 }
 
-func runNodeUse(cmd *cobra.Command, opts Options, specArg string, global bool) error {
-	spec := strings.TrimSpace(specArg)
+func runNodeUse(cmd *cobra.Command, opts Options, args []string, global bool) error {
+	if len(args) == 0 {
+		return errors.New(`missing Node.js version (usage: n1 node use <version>, e.g. "n1 node use 22" or "n1 node use lts")`)
+	}
+	if len(args) > 1 {
+		return fmt.Errorf("expected a single Node.js version, got %d arguments (usage: n1 node use <version>)", len(args))
+	}
+
+	spec := strings.TrimSpace(args[0])
 	if spec == "" {
-		return errors.New("version cannot be empty")
+		return errors.New("version cannot be empty (usage: n1 node use <version>)")
 	}
 
 	workDir := opts.WorkDir

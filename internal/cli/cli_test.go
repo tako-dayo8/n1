@@ -1193,13 +1193,16 @@ func TestUseCommand(t *testing.T) {
 		isolateToolchainEnv(t, n1Home, mirror.server.URL)
 
 		errCases := []struct {
-			name string
-			args []string
+			name            string
+			args            []string
+			wantErrContains string
 		}{
-			{name: "no args", args: []string{"node", "use"}},
-			{name: "too many args", args: []string{"node", "use", "20", "22"}},
-			{name: "empty arg", args: []string{"node", "use", ""}},
-			{name: "whitespace arg", args: []string{"node", "use", "   "}},
+			{name: "no args", args: []string{"node", "use"}, wantErrContains: "missing Node.js version"},
+			{name: "deprecated no args", args: []string{"use"}, wantErrContains: "missing Node.js version"},
+			{name: "too many args", args: []string{"node", "use", "20", "22"}, wantErrContains: "expected a single Node.js version"},
+			{name: "deprecated too many args", args: []string{"use", "20", "22"}, wantErrContains: "expected a single Node.js version"},
+			{name: "empty arg", args: []string{"node", "use", ""}, wantErrContains: "version cannot be empty"},
+			{name: "whitespace arg", args: []string{"node", "use", "   "}, wantErrContains: "version cannot be empty"},
 			{name: "unknown exact version", args: []string{"node", "use", "99.99.99"}},
 			{name: "unknown major version", args: []string{"node", "use", "99"}},
 		}
@@ -1209,6 +1212,12 @@ func TestUseCommand(t *testing.T) {
 				_, _, err := executeCmd(cli.Options{WorkDir: workDir}, tc.args...)
 				if err == nil {
 					t.Fatalf("expected error for n1 %v, got nil", tc.args)
+				}
+				if strings.Contains(err.Error(), "accepts 1 arg(s)") {
+					t.Errorf("expected user-friendly error instead of raw Cobra message, got %q", err.Error())
+				}
+				if tc.wantErrContains != "" && !strings.Contains(err.Error(), tc.wantErrContains) {
+					t.Errorf("error = %q, want substring %q", err.Error(), tc.wantErrContains)
 				}
 				if _, statErr := os.Stat(filepath.Join(workDir, ".node-version")); !errors.Is(statErr, os.ErrNotExist) {
 					t.Errorf("expected .node-version not to be created on error for %v, stat err: %v", tc.args, statErr)
@@ -1672,13 +1681,14 @@ func TestNodeInstallCommand(t *testing.T) {
 		isolateToolchainEnv(t, n1Home, mirror.server.URL)
 
 		errCases := []struct {
-			name string
-			args []string
+			name            string
+			args            []string
+			wantErrContains string
 		}{
-			{name: "missing arg", args: []string{"node", "install"}},
-			{name: "missing arg via alias i", args: []string{"node", "i"}},
-			{name: "empty arg", args: []string{"node", "install", ""}},
-			{name: "whitespace arg", args: []string{"node", "install", "   "}},
+			{name: "missing arg", args: []string{"node", "install"}, wantErrContains: "missing Node.js version"},
+			{name: "missing arg via alias i", args: []string{"node", "i"}, wantErrContains: "missing Node.js version"},
+			{name: "empty arg", args: []string{"node", "install", ""}, wantErrContains: "version cannot be empty"},
+			{name: "whitespace arg", args: []string{"node", "install", "   "}, wantErrContains: "version cannot be empty"},
 			{name: "unknown exact version", args: []string{"node", "install", "99.99.99"}},
 			{name: "unknown major version", args: []string{"node", "install", "99"}},
 		}
@@ -1688,6 +1698,12 @@ func TestNodeInstallCommand(t *testing.T) {
 				_, _, err := executeCmd(cli.Options{WorkDir: workDir}, tc.args...)
 				if err == nil {
 					t.Fatalf("expected error for n1 %v, got nil", tc.args)
+				}
+				if strings.Contains(err.Error(), "requires at least 1 arg(s)") {
+					t.Errorf("expected user-friendly error instead of raw Cobra message, got %q", err.Error())
+				}
+				if tc.wantErrContains != "" && !strings.Contains(err.Error(), tc.wantErrContains) {
+					t.Errorf("error = %q, want substring %q", err.Error(), tc.wantErrContains)
 				}
 				if _, statErr := os.Stat(filepath.Join(workDir, ".node-version")); !errors.Is(statErr, os.ErrNotExist) {
 					t.Errorf("expected .node-version not to exist on error for %v, stat err: %v", tc.args, statErr)
