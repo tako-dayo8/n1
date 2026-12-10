@@ -1,8 +1,8 @@
 # n1 Phase 2 設計・要件仕様書 (SPEC_PHASE2.md)
 
-- **対象フェーズ**: Phase 2（自己アップデート・グローバルパッケージ管理・Node.js アンインストール）
-- **作業ブランチ**: `feat/phase2`（`main` から分岐。全 Wave の隔離 worktree は `feat/phase2` を起点とし、完了後 `feat/phase2` へ統合して `main` 向け PR でマージする）
-- **策定日**: 2026-12-08
+- **対象フェーズ**: Phase 2（自己アップデート・グローバルパッケージ管理・Node.js アンインストール・旧 `n1 use` 完全廃止）
+- **作業ブランチ**: `feat/phase2`（`main` から分岐し `fab3338` の CLI 整理を取り込み済み。全 Wave の隔離 worktree は `feat/phase2` を起点とし、完了後 `feat/phase2` へ統合して `main` 向け PR でマージする）
+- **最終更新日**: 2026-12-10
 - **ステータス**: 設計確定（実装着手待ち）
 - **前提ドキュメント**: [SPEC.md](./SPEC.md)（Phase 1 MVP）、[CI_CD.md](./CI_CD.md)（GitHub Releases 配布契約）
 
@@ -10,11 +10,12 @@
 
 ## 1. Phase 2 スコープ概要
 
-Phase 2 は実用上優先度の高い以下 3 機能に絞って実装する。
+Phase 2 は実用上優先度の高い以下 3 機能＋非推奨コマンド整理に絞って実装する。
 
 1. **自己アップデート**: `n1 upgrade [version] [--check]`
 2. **グローバルパッケージ管理**: `n1 add -g <pkg...>` / `n1 remove -g <pkg...>` / `n1 list -g`（`uv tool` 型・パッケージ単位隔離）
 3. **Node.js アンインストール**: `n1 node uninstall <version...> [--force]`（エイリアス: `rm`, `remove`）
+4. **旧トップレベル `n1 use` の完全廃止**: 非推奨エイリアス `newUseCmd` を `rootCmd` から削除し、`n1 use` 実行時は未知コマンドとしてエラー終了（終了コード 1）させる（Node.js 切替は `n1 node use` に一本化）
 
 ---
 
@@ -278,7 +279,7 @@ func (m *Manager) List() ([]InstalledEntry, error)
 | :--- | :--- |
 | `n1 add -g <pkg...>` (`--global`) | グローバル追加。`-D` / `--save-dev` との併用はエラー。出力例: `Installed globally: typescript@5.7.2 (bins: tsc, tsserver)` |
 | `n1 remove -g <pkg...>` (`rm -g`, `--global`) | グローバル削除。出力例: `Removed globally: typescript (bins removed: tsc, tsserver)` |
-| `n1 list -g` (`ls -g`, `--global`) | グローバル導入済みパッケージ一覧を表示。`--installed` / `--lts` / `--all` との併用はエラー。 |
+| `n1 list -g` (`ls -g`, `--global`) | グローバル導入済みパッケージ一覧を表示（プロジェクト外でも実行可能）。`-g` なし時は既存のプロジェクト直接依存パッケージ一覧（`Dependencies:` / `DevDependencies:`）を表示。 |
 
 `n1 list -g` 出力フォーマット:
 ```text
@@ -303,7 +304,7 @@ n1 node uninstall <version...> [-f|--force]
 ```
 
 - **エイリアス**: `rm`, `remove`（`n1 node rm 20`, `n1 node remove 22.11.0`）
-- **引数**: 1 個以上のバージョン指定（`n1 node install` と対称。重複指定は解決後に重複除外）。
+- **引数**: 1 個以上のバージョン指定（`n1 node install` と対称。重複指定は解決後に重複除外）。`cobra.ArbitraryArgs` を用い、引数 0 個時は `missing Node.js version (usage: n1 node uninstall <version...>, e.g. "n1 node uninstall 22")` のように `n1 node use` / `n1 node install` と統一した usage 付きエラーを返す。
 - **フラグ**: `-f`, `--force`（アクティブ／グローバルデフォルト保護を解除して削除）
 - **ネットワークアクセス**: 不要（ローカルの `~/.n1/toolchains/` に対してオフライン完結で動作する）。
 
@@ -348,7 +349,7 @@ func (m *Manager) Uninstall(specs []string, opts UninstallOptions) (*UninstallRe
      - **グローバルデフォルト**: `m.Config.DefaultVersionFile()` を読み、完全バージョンまたはキャッシュ済み index で解決できるバージョン（ローカル導入済みと一致するもの）を保護対象（理由: `global default`）とする。
      - **カレントアクティブ**: キャッシュ済み `node-index.json`（あれば）を用いた `m.resolveActiveOffline(workDir, cachedReleases)` で解決できたバージョン（`SourceLatestLTS` は未設定フォールバックなので除外し、`.node-version` / `.nvmrc` / `package.json (engines.node)` / `default` に由来するものを保護対象とする）。
    - `opts.Force == false` で保護対象に該当した場合、`ErrVersionProtected` をラップした分かりやすいエラーを返す（例: `cannot uninstall Node.js v22.11.0 (active via .node-version); re-run with --force to remove anyway`）。
-   - `opts.Force == true` で削除した場合、もし削除対象にグローバルデフォルトバージョンが含まれていれば `res.RemovedDefault = true`・`res.DefaultVersion = ver` を設定する（CLI が `stderr` へ `Warning: removed global default Node.js v<ver>; run "n1 use -g <version>" to set a new default` を出力。`default-version` ファイル自体は勝手に消さない）。
+   - `opts.Force == true` で削除した場合、もし削除対象にグローバルデフォルトバージョンが含まれていれば `res.RemovedDefault = true`・`res.DefaultVersion = ver` を設定する（CLI が `stderr` へ `Warning: removed global default Node.js v<ver>; run "n1 node use -g <version>" to set a new default` を出力。`default-version` ファイル自体は勝手に消さない）。
 3. **安全なディレクトリ削除**:
    - 削除対象ディレクトリが `filepath.Clean(m.Config.ToolchainsDir())` の直接の子ディレクトリであることを必ず検証してから `os.RemoveAll(dir)` を実行する。
 4. **CLI 出力**:
@@ -375,7 +376,7 @@ func (m *Manager) Uninstall(specs []string, opts UninstallOptions) (*UninstallRe
 ### Wave 2（CLI 統合 + レビュー）
 | 担当 | 対象ファイル | 実装内容 |
 | :--- | :--- | :--- |
-| **Coder D (`cli`)** | `internal/cli/{root,upgrade,add,remove,list,node}.go` | `n1 upgrade`, `n1 add -g`, `n1 remove -g`, `n1 list -g`, `n1 node uninstall` のコマンド配線・フラグ検証・出力整形 |
+| **Coder D (`cli`)** | `internal/cli/{root,use,upgrade,add,remove,list,node}.go` | `n1 upgrade`, `n1 add -g`, `n1 remove -g`, `n1 list -g`, `n1 node uninstall` のコマンド配線・フラグ検証・出力整形、および旧トップレベル `n1 use`（`newUseCmd`・`deprecatedUseWarning`）の完全削除 |
 
 ### Wave 3（独立テスト徹底型・機能毎並列テスト）
 | 担当 | 対象ファイル | 検証観点 |
@@ -383,11 +384,11 @@ func (m *Manager) Uninstall(specs []string, opts UninstallOptions) (*UninstallRe
 | **Tester A (`selfupdate`)** | `internal/selfupdate/selfupdate_test.go` | モック HTTP サーバーでの `/latest` リダイレクト解決・バージョン指定・`--check`・最新済みスキップ・SHA-256 改ざん拒否・Zip Slip 拒否・バイナリ置換＆シム同期 |
 | **Tester B (`globalpkg`)** | `internal/globalpkg/globalpkg_test.go` | モック npm レジストリでの単体/複数/スコープ付き追加・再インストール時の旧 bin 掃除・予約名 (`node`/`n1`/`n1x`) 拒否・他パッケージとの bin 衝突拒否・非管理ファイル保護・削除＆一覧・プロジェクト外実行 |
 | **Tester C (`toolchain`)** | `internal/toolchain/uninstall_test.go` | 完全/部分指定解決・複数一致時の曖昧エラー・未導入エラー・`.node-version`/`.nvmrc`/`engines.node`/`default-version` 保護・`--force` 強制削除＆デフォルト警告・複数指定時の事前バリデーション（部分削除しない） |
-| **Tester D (`cli`)** | `internal/cli/phase2_cli_test.go` | `n1 upgrade`, `n1 add -g`, `n1 remove -g`, `n1 list -g`, `n1 node uninstall` の E2E CLI テスト（排他フラグエラー `-g -D`, `-g --lts` 含む） |
+| **Tester D (`cli`)** | `internal/cli/phase2_cli_test.go`（＋既存 `cli_test.go` の `n1 use` 廃止追従） | `n1 upgrade`（**実バイナリ自己置換統合テスト**: `-ldflags` で `0.1.0` / `0.2.0` をビルドし実行中プロセス自身の置換・シム同期・2回目 `already up to date`・Windows `.old` 掃除まで検証）、`n1 add -g`, `n1 remove -g`, `n1 list -g`, `n1 node uninstall` の E2E CLI テスト、排他フラグエラー（`-g -D`）、旧 `n1 use` がエラー終了することの検証 |
 
 ### Wave 4（統合ゲート & ドキュメント同期）
 - `go vet ./...`
 - `go test -count=1 -cover ./...`
 - 6 ターゲットクロスコンパイル（`linux/darwin/windows` × `amd64/arm64`）
-- Docker 実環境疎通確認（`n1 add -g typescript` → `tsc --version`、`n1 list -g`、`n1 remove -g typescript`、`n1 node uninstall`）
-- `README.md` / `README_JA.md` / `.agent/TASKS.md` / `.agent/MEMORY.md` 同期
+- `docker build -t n1-test .` で `n1-test` イメージを最新状態へ再ビルド（[RULE.md §4](../RULE.md) 準拠）＋ Docker 実環境疎通確認（`n1 add -g typescript` → `tsc --version`、`n1 list -g`、`n1 remove -g typescript`、`n1 node uninstall`、`n1 upgrade` 実 GitHub Releases `v0.1.0` 疎通、旧 `n1 use` エラー確認）
+- `README.md` / `README_JA.md` / `.agent/docs/SPEC.md` / `.agent/TASKS.md` / `.agent/MEMORY.md` 同期

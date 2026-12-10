@@ -13,14 +13,14 @@
   - 再開ポイント: <中断時に次に行うべき具体的な1手>
 -->
 
-- [ ] **Phase 2 機能実装（自己アップデート・グローバルパッケージ管理・Node.js アンインストール）**（フェーズ: 事前設計完了・実装着手待ち / ブランチ: `feat/phase2`）
-  - [x] 要件すり合わせ完了（`n1 upgrade`・`uv tool` 型隔離グローバルパッケージ・`n1 node uninstall` アクティブ/デフォルト保護＋`--force`）
+- [ ] **Phase 2 機能実装（自己アップデート・グローバルパッケージ管理・Node.js アンインストール・旧 `n1 use` 廃止）**（フェーズ: 事前設計完了・実装着手待ち / ブランチ: `feat/phase2`）
+  - [x] 要件すり合わせ完了（`n1 upgrade`・`uv tool` 型隔離グローバルパッケージ・`n1 node uninstall` アクティブ/デフォルト保護＋`--force`・旧 `n1 use` 完全廃止）
   - [x] Phase 2 設計仕様書（`.agent/docs/SPEC_PHASE2.md`）策定＆`.agent/` ドキュメント同期
-  - [x] 機能開発用ブランチ `feat/phase2` 作成・設計ドキュメントコミット完了
+  - [x] 機能開発用ブランチ `feat/phase2` 作成・`main`（PR #4 CLI 整理）マージ・設計書整合済み
   - [ ] Wave 0/1: 基盤拡張（`internal/config`）＋ 3 機能並列実装（`internal/selfupdate`, `internal/globalpkg`, `internal/toolchain`）＋ 1対1 レビュー
-  - [ ] Wave 2: CLI 統合（`internal/cli`: `upgrade`, `add -g`, `remove -g`, `list -g`, `node uninstall`）＋ レビュー
-  - [ ] Wave 3: 独立テスト作成・実行（各パッケージ＋CLI 結合テスト）
-  - [ ] 統合ゲート（`go vet` / `go test -count=1 -cover ./...` / 6 ターゲットクロスビルド / Docker 疎通）＋ README / CONTRIBUTING 同期 → `main` 向け PR 作成
+  - [ ] Wave 2: CLI 統合（`internal/cli`: `upgrade`, `add -g`, `remove -g`, `list -g`, `node uninstall`, 旧 `n1 use` 削除）＋ レビュー
+  - [ ] Wave 3: 独立テスト作成・実行（各パッケージ＋CLI 結合テスト＋実バイナリ自己置換統合テスト）
+  - [ ] 統合ゲート（`go vet` / `go test -count=1 -cover ./...` / 6 ターゲットクロスビルド / `docker build -t n1-test .` 再ビルド＆実環境疎通）＋ README / SPEC 同期 → `main` 向け PR 作成
   - 再開ポイント: `feat/phase2` ブランチ上で `.agent/docs/SPEC_PHASE2.md` に従い Wave 0 (`internal/config`) → Wave 1（各隔離 worktree は `feat/phase2` 起点で作成し `feat/phase2` へ統合）へ着手する
 
 ## 未着手 (Todo)
