@@ -601,8 +601,11 @@ func (m *Manager) ResolveActive(ctx context.Context, startDir string) (*ActiveRe
 	return res, nil
 }
 
-// EnsureActive resolves the active Node.js version for startDir, emits a notice
-// when falling back to latest LTS, and downloads/installs the toolchain if missing.
+// EnsureActive resolves the active Node.js version for startDir, downloads and
+// installs the toolchain if missing, and when falling back to latest LTS
+// persists the resolved version as the global default (~/.n1/default-version)
+// and emits a one-time notice to noticeWriter (falling back to a transient
+// notice if the default file cannot be written).
 func (m *Manager) EnsureActive(ctx context.Context, startDir string, noticeWriter io.Writer) (*ActiveResolution, error) {
 	if err := m.requireConfig(); err != nil {
 		return nil, err
@@ -614,10 +617,6 @@ func (m *Manager) EnsureActive(ctx context.Context, startDir string, noticeWrite
 	res, err := m.ResolveActive(ctx, startDir)
 	if err != nil {
 		return nil, err
-	}
-
-	if res.Source == SourceLatestLTS && noticeWriter != nil {
-		_, _ = fmt.Fprintf(noticeWriter, "n1: no Node.js version configured; using latest LTS v%s\n", res.Version)
 	}
 
 	if !res.Installed {
@@ -643,6 +642,20 @@ func (m *Manager) EnsureActive(ctx context.Context, startDir string, noticeWrite
 		res.Dir = inst.Dir
 		res.NodeBin = inst.NodeBin
 		res.BinDir = inst.BinDir
+	}
+
+	if res.Source == SourceLatestLTS {
+		if err := WriteVersionFile(m.Config.DefaultVersionFile(), res.Version); err == nil {
+			if noticeWriter != nil {
+				_, _ = fmt.Fprintf(
+					noticeWriter,
+					"n1: no Node.js version configured; set global default to latest LTS v%s (change with \"n1 node use -g <version>\")\n",
+					res.Version,
+				)
+			}
+		} else if noticeWriter != nil {
+			_, _ = fmt.Fprintf(noticeWriter, "n1: no Node.js version configured; using latest LTS v%s\n", res.Version)
+		}
 	}
 
 	return res, nil

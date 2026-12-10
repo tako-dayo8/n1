@@ -174,7 +174,7 @@ When running `node`, `n1 run`, `n1x`, or `n1 node list`, `n1` walks upward from 
 2. **`.nvmrc`** (supports aliases such as `lts/*`)
 3. **`package.json` (`engines.node`)** (SemVer range; prefers the latest matching LTS release, falling back to the latest matching stable release)
 4. **Global default** (`~/.n1/default-version`, set via `n1 node use -g`)
-5. **Fallback**: Automatically resolves and installs the latest LTS release
+5. **Fallback**: Automatically resolves and installs the latest LTS release, saves it as the global default (`~/.n1/default-version`) on first run (changeable via `n1 node use -g <version>`), and prints a one-time notice to stderr
 
 Within each directory, checks run in order `1 -> 2 -> 3` before moving to the parent directory.
 
