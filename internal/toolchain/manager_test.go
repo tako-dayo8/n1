@@ -715,6 +715,9 @@ func TestManager_ResolveActive(t *testing.T) {
 		if res.Version != "22.11.0" || res.Source != toolchain.SourceLatestLTS || res.Installed {
 			t.Errorf("fallback resolution = %+v, want version=22.11.0 source=%q installed=false", res, toolchain.SourceLatestLTS)
 		}
+		if _, err := os.Stat(cfg.DefaultVersionFile()); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("ResolveActive must remain read-only and not create %s (stat err = %v)", cfg.DefaultVersionFile(), err)
+		}
 
 		// 2. Global default-version beats latest LTS.
 		if err := toolchain.WriteVersionFile(cfg.DefaultVersionFile(), "20.18.0"); err != nil {
@@ -813,6 +816,28 @@ func TestManager_ResolveActive(t *testing.T) {
 			t.Errorf("resInstalled.NodeBin = %q, want %q", resInstalled.NodeBin, filepath.Join(dir, platform.NodeBinaryRelPath()))
 		}
 	})
+
+	t.Run("ResolveActive is read-only and does not write default-version on latest LTS fallback", func(t *testing.T) {
+		platform := toolchain.CurrentPlatform()
+		mirror := newMgrMockMirror(t, platform, mgrDefaultReleases())
+		cfg := mgrNewIsolatedConfig(t, mirror.URL())
+		mgr := toolchain.NewManager(cfg)
+		workDir := t.TempDir()
+
+		// Even when latest LTS is already installed, ResolveActive must stay side-effect-free.
+		mgrSeedInstalledToolchain(t, cfg, platform, "22.11.0")
+
+		res, err := mgr.ResolveActive(context.Background(), workDir)
+		if err != nil {
+			t.Fatalf("ResolveActive() error = %v", err)
+		}
+		if !res.Installed || res.Version != "22.11.0" || res.Source != toolchain.SourceLatestLTS {
+			t.Errorf("res = %+v, want installed=true version=22.11.0 source=%q", res, toolchain.SourceLatestLTS)
+		}
+		if _, statErr := os.Stat(cfg.DefaultVersionFile()); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("ResolveActive must not create default-version (stat err = %v)", statErr)
+		}
+	})
 }
 
 func TestManager_EnsureActive(t *testing.T) {
@@ -871,7 +896,7 @@ func TestManager_EnsureActive(t *testing.T) {
 		}
 	})
 
-	t.Run("latest LTS fallback writes concise notice to noticeWriter and auto-installs", func(t *testing.T) {
+	t.Run("latest LTS fallback auto-installs, saves global default, and emits one-time notice", func(t *testing.T) {
 		platform := toolchain.CurrentPlatform()
 		mirror := newMgrMockMirror(t, platform, mgrDefaultReleases())
 		cfg := mgrNewIsolatedConfig(t, mirror.URL())
@@ -896,19 +921,197 @@ func TestManager_EnsureActive(t *testing.T) {
 			t.Errorf("expected auto-installed NodeBin %q to exist: %v", res.NodeBin, err)
 		}
 
-		noticeText := notice.String()
-		if strings.TrimSpace(noticeText) == "" {
-			t.Fatal("expected concise notice on noticeWriter for latest LTS fallback, got empty string")
+		// Verify ~/.n1/default-version was persisted with the exact resolved version.
+		defaultData, err := os.ReadFile(cfg.DefaultVersionFile())
+		if err != nil {
+			t.Fatalf("expected default-version file %q to be created: %v", cfg.DefaultVersionFile(), err)
 		}
-		if !strings.Contains(noticeText, "v22.11.0") {
-			t.Errorf("expected notice %q to mention resolved version v22.11.0", noticeText)
+		if got := strings.TrimSpace(string(defaultData)); got != "22.11.0" {
+			t.Errorf("default-version content = %q, want %q", got, "22.11.0")
 		}
-		if !strings.Contains(strings.ToLower(noticeText), "lts") {
-			t.Errorf("expected notice %q to mention LTS", noticeText)
+
+		wantNotice := "n1: no Node.js version configured; set global default to latest LTS v22.11.0 (change with \"n1 node use -g <version>\")\n"
+		if notice.String() != wantNotice {
+			t.Errorf("notice = %q, want %q", notice.String(), wantNotice)
 		}
 	})
 
-	t.Run("latest LTS fallback succeeds with nil noticeWriter", func(t *testing.T) {
+	t.Run("second EnsureActive after LTS auto-default resolves silently offline via SourceGlobalDefault", func(t *testing.T) {
+		platform := toolchain.CurrentPlatform()
+		mirror := newMgrMockMirror(t, platform, mgrDefaultReleases())
+		cfg := mgrNewIsolatedConfig(t, mirror.URL())
+		mgr := toolchain.NewManager(cfg)
+		workDir := t.TempDir()
+
+		var firstNotice bytes.Buffer
+		first, err := mgr.EnsureActive(context.Background(), workDir, &firstNotice)
+		if err != nil {
+			t.Fatalf("first EnsureActive() error = %v", err)
+		}
+		if first.Source != toolchain.SourceLatestLTS || first.Version != "22.11.0" {
+			t.Fatalf("first res = %+v, want version=22.11.0 source=%q", first, toolchain.SourceLatestLTS)
+		}
+		if !strings.Contains(firstNotice.String(), "set global default to latest LTS v22.11.0") {
+			t.Errorf("first notice = %q, expected global default notice", firstNotice.String())
+		}
+
+		// Point a new Manager at an unreachable mirror and delete the index cache
+		// to prove the second call runs completely offline using default-version.
+		offlineCfg := &config.Config{
+			Home:       cfg.Home,
+			NodeMirror: mgrUnreachableMirrorURL(t),
+		}
+		_ = os.Remove(cfg.NodeIndexCacheFile())
+		offlineMgr := toolchain.NewManager(offlineCfg)
+
+		var secondNotice bytes.Buffer
+		second, err := offlineMgr.EnsureActive(context.Background(), workDir, &secondNotice)
+		if err != nil {
+			t.Fatalf("second EnsureActive() offline error = %v", err)
+		}
+		if !second.Installed || second.Version != "22.11.0" || second.Source != toolchain.SourceGlobalDefault {
+			t.Errorf("second res = %+v, want installed=true version=22.11.0 source=%q", second, toolchain.SourceGlobalDefault)
+		}
+		if second.SourcePath != offlineCfg.DefaultVersionFile() {
+			t.Errorf("second.SourcePath = %q, want %q", second.SourcePath, offlineCfg.DefaultVersionFile())
+		}
+		if secondNotice.Len() != 0 {
+			t.Errorf("expected empty notice on second EnsureActive, got %q", secondNotice.String())
+		}
+	})
+
+	t.Run("latest LTS fallback saves global default even when version is already installed", func(t *testing.T) {
+		platform := toolchain.CurrentPlatform()
+		mirror := newMgrMockMirror(t, platform, mgrDefaultReleases())
+		cfg := mgrNewIsolatedConfig(t, mirror.URL())
+		mgr := toolchain.NewManager(cfg)
+		workDir := t.TempDir()
+
+		// Pre-install latest LTS (e.g., via `n1 node install 22`) without setting default-version.
+		mgrSeedInstalledToolchain(t, cfg, platform, "22.11.0")
+
+		var firstNotice bytes.Buffer
+		first, err := mgr.EnsureActive(context.Background(), workDir, &firstNotice)
+		if err != nil {
+			t.Fatalf("first EnsureActive() error = %v", err)
+		}
+		if !first.Installed || first.Version != "22.11.0" || first.Source != toolchain.SourceLatestLTS {
+			t.Errorf("first res = %+v, want installed=true version=22.11.0 source=%q", first, toolchain.SourceLatestLTS)
+		}
+		if mirror.archiveHits.Load() != 0 {
+			t.Errorf("expected 0 archive downloads for pre-installed LTS, got %d", mirror.archiveHits.Load())
+		}
+		defaultData, err := os.ReadFile(cfg.DefaultVersionFile())
+		if err != nil {
+			t.Fatalf("expected default-version to be written for pre-installed LTS: %v", err)
+		}
+		if got := strings.TrimSpace(string(defaultData)); got != "22.11.0" {
+			t.Errorf("default-version content = %q, want %q", got, "22.11.0")
+		}
+		wantNotice := "n1: no Node.js version configured; set global default to latest LTS v22.11.0 (change with \"n1 node use -g <version>\")\n"
+		if firstNotice.String() != wantNotice {
+			t.Errorf("first notice = %q, want %q", firstNotice.String(), wantNotice)
+		}
+
+		var secondNotice bytes.Buffer
+		second, err := mgr.EnsureActive(context.Background(), workDir, &secondNotice)
+		if err != nil {
+			t.Fatalf("second EnsureActive() error = %v", err)
+		}
+		if second.Source != toolchain.SourceGlobalDefault || second.Version != "22.11.0" {
+			t.Errorf("second res = %+v, want version=22.11.0 source=%q", second, toolchain.SourceGlobalDefault)
+		}
+		if secondNotice.Len() != 0 {
+			t.Errorf("expected silent second call, got %q", secondNotice.String())
+		}
+	})
+
+	t.Run("failed download during latest LTS fallback does not create default-version", func(t *testing.T) {
+		platform := toolchain.CurrentPlatform()
+		mirror := newMgrMockMirror(t, platform, mgrDefaultReleases())
+		mirror.setCorruptSHA("22.11.0", true)
+		cfg := mgrNewIsolatedConfig(t, mirror.URL())
+		mgr := toolchain.NewManager(cfg)
+		workDir := t.TempDir()
+
+		var notice bytes.Buffer
+		_, err := mgr.EnsureActive(context.Background(), workDir, &notice)
+		if err == nil {
+			t.Fatal("expected EnsureActive to fail on checksum mismatch, got nil")
+		}
+		if _, statErr := os.Stat(cfg.DefaultVersionFile()); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("default-version must not be created when download fails (stat err = %v)", statErr)
+		}
+		if notice.Len() != 0 {
+			t.Errorf("expected no notice when download fails, got %q", notice.String())
+		}
+	})
+
+	t.Run("unwritable default-version falls back gracefully without failing EnsureActive", func(t *testing.T) {
+		platform := toolchain.CurrentPlatform()
+		mirror := newMgrMockMirror(t, platform, mgrDefaultReleases())
+		cfg := mgrNewIsolatedConfig(t, mirror.URL())
+		mgr := toolchain.NewManager(cfg)
+		workDir := t.TempDir()
+
+		// Create default-version as a directory so WriteVersionFile fails cross-platform.
+		if err := os.MkdirAll(cfg.DefaultVersionFile(), 0o755); err != nil {
+			t.Fatalf("mkdir default-version dir: %v", err)
+		}
+
+		var notice bytes.Buffer
+		res, err := mgr.EnsureActive(context.Background(), workDir, &notice)
+		if err != nil {
+			t.Fatalf("EnsureActive() should succeed when default-version cannot be written: %v", err)
+		}
+		if !res.Installed || res.Version != "22.11.0" || res.Source != toolchain.SourceLatestLTS {
+			t.Errorf("res = %+v, want installed=true version=22.11.0 source=%q", res, toolchain.SourceLatestLTS)
+		}
+		wantFallback := "n1: no Node.js version configured; using latest LTS v22.11.0\n"
+		if notice.String() != wantFallback {
+			t.Errorf("notice = %q, want %q", notice.String(), wantFallback)
+		}
+	})
+
+	t.Run("read-only N1_HOME with pre-installed LTS falls back gracefully", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("read-only directory permissions require non-root Unix")
+		}
+
+		platform := toolchain.CurrentPlatform()
+		mirror := newMgrMockMirror(t, platform, mgrDefaultReleases())
+		cfg := mgrNewIsolatedConfig(t, mirror.URL())
+		mgr := toolchain.NewManager(cfg)
+		workDir := t.TempDir()
+
+		// Pre-install LTS and create writable cache dir, then make N1_HOME itself read-only
+		// so creating default-version directly under N1_HOME fails with permission denied.
+		mgrSeedInstalledToolchain(t, cfg, platform, "22.11.0")
+		if err := os.MkdirAll(cfg.CacheDir(), 0o755); err != nil {
+			t.Fatalf("mkdir cache dir: %v", err)
+		}
+		if err := os.Chmod(cfg.Home, 0o555); err != nil {
+			t.Fatalf("chmod N1_HOME read-only: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(cfg.Home, 0o755)
+		})
+
+		var notice bytes.Buffer
+		res, err := mgr.EnsureActive(context.Background(), workDir, &notice)
+		if err != nil {
+			t.Fatalf("EnsureActive() should succeed on read-only N1_HOME: %v", err)
+		}
+		if !res.Installed || res.Version != "22.11.0" || res.Source != toolchain.SourceLatestLTS {
+			t.Errorf("res = %+v, want installed=true version=22.11.0 source=%q", res, toolchain.SourceLatestLTS)
+		}
+		wantFallback := "n1: no Node.js version configured; using latest LTS v22.11.0\n"
+		if notice.String() != wantFallback {
+			t.Errorf("notice = %q, want %q", notice.String(), wantFallback)
+		}
+	})
+
+	t.Run("latest LTS fallback succeeds with nil noticeWriter and still saves default-version", func(t *testing.T) {
 		platform := toolchain.CurrentPlatform()
 		mirror := newMgrMockMirror(t, platform, mgrDefaultReleases())
 		cfg := mgrNewIsolatedConfig(t, mirror.URL())
@@ -921,6 +1124,13 @@ func TestManager_EnsureActive(t *testing.T) {
 		}
 		if !res.Installed || res.Version != "22.11.0" || res.Source != toolchain.SourceLatestLTS {
 			t.Errorf("res = %+v, want installed=true version=22.11.0 source=latest LTS", res)
+		}
+		defaultData, err := os.ReadFile(cfg.DefaultVersionFile())
+		if err != nil {
+			t.Fatalf("expected default-version to be written with nil noticeWriter: %v", err)
+		}
+		if got := strings.TrimSpace(string(defaultData)); got != "22.11.0" {
+			t.Errorf("default-version content = %q, want %q", got, "22.11.0")
 		}
 	})
 }
