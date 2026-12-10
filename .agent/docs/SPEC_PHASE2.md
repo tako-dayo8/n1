@@ -3,7 +3,7 @@
 - **対象フェーズ**: Phase 2（自己アップデート・グローバルパッケージ管理・Node.js アンインストール・旧 `n1 use` 完全廃止）
 - **作業ブランチ**: `feat/phase2`（`main` から分岐し `fab3338` の CLI 整理を取り込み済み。全 Wave の隔離 worktree は `feat/phase2` を起点とし、完了後 `feat/phase2` へ統合して `main` 向け PR でマージする）
 - **最終更新日**: 2026-12-10
-- **ステータス**: 設計確定（実装着手待ち）
+- **ステータス**: 完了（`feat/phase2` 全 Wave 実装・1対1レビュー・独立テスト・統合ゲート・Docker 実環境 E2E 通過済み）
 - **前提ドキュメント**: [SPEC.md](./SPEC.md)（Phase 1 MVP）、[CI_CD.md](./CI_CD.md)（GitHub Releases 配布契約）
 
 ---

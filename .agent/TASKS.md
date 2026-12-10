@@ -13,15 +13,7 @@
   - 再開ポイント: <中断時に次に行うべき具体的な1手>
 -->
 
-- [ ] **Phase 2 機能実装（自己アップデート・グローバルパッケージ管理・Node.js アンインストール・旧 `n1 use` 廃止）**（フェーズ: 事前設計完了・実装着手待ち / ブランチ: `feat/phase2`）
-  - [x] 要件すり合わせ完了（`n1 upgrade`・`uv tool` 型隔離グローバルパッケージ・`n1 node uninstall` アクティブ/デフォルト保護＋`--force`・旧 `n1 use` 完全廃止）
-  - [x] Phase 2 設計仕様書（`.agent/docs/SPEC_PHASE2.md`）策定＆`.agent/` ドキュメント同期
-  - [x] 機能開発用ブランチ `feat/phase2` 作成・`main`（PR #4 CLI 整理）マージ・設計書整合済み
-  - [ ] Wave 0/1: 基盤拡張（`internal/config`）＋ 3 機能並列実装（`internal/selfupdate`, `internal/globalpkg`, `internal/toolchain`）＋ 1対1 レビュー
-  - [ ] Wave 2: CLI 統合（`internal/cli`: `upgrade`, `add -g`, `remove -g`, `list -g`, `node uninstall`, 旧 `n1 use` 削除）＋ レビュー
-  - [ ] Wave 3: 独立テスト作成・実行（各パッケージ＋CLI 結合テスト＋実バイナリ自己置換統合テスト）
-  - [ ] 統合ゲート（`go vet` / `go test -count=1 -cover ./...` / 6 ターゲットクロスビルド / `docker build -t n1-test .` 再ビルド＆実環境疎通）＋ README / SPEC 同期 → `main` 向け PR 作成
-  - 再開ポイント: `feat/phase2` ブランチ上で `.agent/docs/SPEC_PHASE2.md` に従い Wave 0 (`internal/config`) → Wave 1（各隔離 worktree は `feat/phase2` 起点で作成し `feat/phase2` へ統合）へ着手する
+- （現在なし）
 
 ## 未着手 (Todo)
 
@@ -53,3 +45,4 @@
 - [x] GitHub Actions `release.yml` 初回稼働確認（`v0.1.0-rc.1` プレリリース公開・実環境ワンライナーインストール疎通確認、および初回正式リリース `v0.1.0` タグ公開完了 — **CI/CD Phase 1 全工程完了**） (2026-12-08)
 - [x] プロジェクト外枠・OSS 運用基盤整備（`CONTRIBUTING.md`, `CONTRIBUTING_JA.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `.github/ISSUE_TEMPLATE/*`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/release.yml`, `.gitignore` 作成、および `README{,_JA}.md`・`.agent/{RULE,MEMORY}.md` 同期・検証完了） (2026-12-08)
 - [x] CLI コマンド整理（ブランチ `refactor/cli-node-namespace`: Node.js 管理を `n1 node use` / `n1 node list` / `n1 node install` に統一、旧 `n1 use` を Phase 2 廃止予定の非推奨エイリアス化、トップレベル `n1 list`/`ls` をプロジェクト直接依存パッケージ一覧に変更、仕様書・README・テスト・6 ターゲットビルド検証完了） (2026-12-10)
+- [x] Phase 2 機能実装（ブランチ `feat/phase2`: `n1 upgrade [version] [--check]` 自己アップデート、`n1 add/remove/list -g` 隔離型グローバルパッケージ管理、`n1 node uninstall` オフライン削除＋アクティブ/デフォルト保護＋`--force`、旧トップレベル `n1 use` 完全廃止、実バイナリ自己置換統合テスト含む全14内部パッケージテスト・6ターゲットビルド・`docker build -t n1-test .` 再ビルド＆Docker 実環境 E2E 通過） (2026-12-10)
