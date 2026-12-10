@@ -448,7 +448,7 @@ func resolveExecutablePath(explicitPath string) (string, error) {
 	return absPath, nil
 }
 
-func stageBinaryFile(srcPath, destDir, baseName string) (tmpPath string, retErr error) {
+func stageBinaryFile(srcPath, destDir, baseName string) (_ string, retErr error) {
 	in, err := os.Open(srcPath)
 	if err != nil {
 		return "", fmt.Errorf("open extracted binary %s: %w", srcPath, err)
@@ -463,27 +463,27 @@ func stageBinaryFile(srcPath, destDir, baseName string) (tmpPath string, retErr 
 	if err != nil {
 		return "", fmt.Errorf("create temp binary in %s: %w", destDir, err)
 	}
-	tmpPath = out.Name()
+	stagedPath := out.Name()
 	defer func() {
 		if retErr != nil {
 			_ = out.Close()
-			_ = os.Remove(tmpPath)
+			_ = os.Remove(stagedPath)
 		}
 	}()
 
 	if _, err := io.Copy(out, in); err != nil {
-		return "", fmt.Errorf("copy new binary to %s: %w", tmpPath, err)
+		return "", fmt.Errorf("copy new binary to %s: %w", stagedPath, err)
 	}
 	if err := out.Sync(); err != nil {
-		return "", fmt.Errorf("sync temp binary %s: %w", tmpPath, err)
+		return "", fmt.Errorf("sync temp binary %s: %w", stagedPath, err)
 	}
 	if err := out.Close(); err != nil {
-		return "", fmt.Errorf("close temp binary %s: %w", tmpPath, err)
+		return "", fmt.Errorf("close temp binary %s: %w", stagedPath, err)
 	}
-	if err := os.Chmod(tmpPath, 0o755); err != nil {
-		return "", fmt.Errorf("chmod temp binary %s: %w", tmpPath, err)
+	if err := os.Chmod(stagedPath, 0o755); err != nil {
+		return "", fmt.Errorf("chmod temp binary %s: %w", stagedPath, err)
 	}
-	return tmpPath, nil
+	return stagedPath, nil
 }
 
 func (m *Manager) shouldSyncShims(exePath string) bool {

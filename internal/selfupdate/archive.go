@@ -202,9 +202,16 @@ func writeZipEntryToFile(f *zip.File, destPath string) error {
 	if err != nil {
 		return fmt.Errorf("open zip entry %q: %w", f.Name, err)
 	}
-	defer func() { _ = rc.Close() }()
 
-	return writeRegularFile(destPath, rc)
+	writeErr := writeRegularFile(destPath, rc)
+	closeErr := rc.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close zip entry %q: %w", f.Name, closeErr)
+	}
+	return nil
 }
 
 func writeRegularFile(destPath string, r io.Reader) error {
