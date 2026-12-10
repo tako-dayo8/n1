@@ -12,7 +12,7 @@ import (
 
 var (
 	// ErrVersionNotInstalled indicates that a requested Node.js version is not installed locally.
-	ErrVersionNotInstalled = errors.New("Node.js version is not installed")
+	ErrVersionNotInstalled = errors.New("version is not installed")
 	// ErrAmbiguousVersion indicates that a partial version spec matches multiple installed Node.js versions.
 	ErrAmbiguousVersion = errors.New("version matches multiple installed Node.js versions")
 	// ErrVersionProtected indicates that a Node.js version is active or configured as global default

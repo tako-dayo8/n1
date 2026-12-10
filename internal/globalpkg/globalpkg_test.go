@@ -1676,7 +1676,7 @@ func TestAddAndRemoveErrorCases(t *testing.T) {
 		assertPathMissing(t, cfg.GlobalManifestFile())
 	})
 
-	t.Run("cancelled context aborts Add and Remove", func(t *testing.T) {
+	t.Run("canceled context aborts Add and Remove", func(t *testing.T) {
 		cfg := isolateConfig(t, reg.server.URL)
 		mgr := globalpkg.NewManager(cfg)
 
@@ -1684,10 +1684,10 @@ func TestAddAndRemoveErrorCases(t *testing.T) {
 		cancel()
 
 		if _, err := mgr.Add(ctx, []string{"valid-pkg"}); !errors.Is(err, context.Canceled) {
-			t.Errorf("Add with cancelled ctx = %v, want context.Canceled", err)
+			t.Errorf("Add with canceled ctx = %v, want context.Canceled", err)
 		}
 		if _, err := mgr.Remove(ctx, []string{"valid-pkg"}); !errors.Is(err, context.Canceled) {
-			t.Errorf("Remove with cancelled ctx = %v, want context.Canceled", err)
+			t.Errorf("Remove with canceled ctx = %v, want context.Canceled", err)
 		}
 		assertPathMissing(t, cfg.GlobalManifestFile())
 	})
