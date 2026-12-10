@@ -17,13 +17,15 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -m -s /bin/bash tester \
-    && mkdir -p /workspace \
-    && chown tester:tester /workspace
+    && mkdir -p /workspace /home/tester/.n1/bin \
+    && chown tester:tester /workspace \
+    && chown -R tester:tester /home/tester/.n1
 
-COPY --from=builder /out/n1 /usr/local/bin/n1
+COPY --chown=tester:tester --from=builder /out/n1 /home/tester/.n1/bin/n1
 
 USER tester
 WORKDIR /workspace
 ENV SHELL="/bin/bash"
+ENV PATH="/home/tester/.n1/bin:${PATH}"
 
 CMD ["/bin/bash"]
