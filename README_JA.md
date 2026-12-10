@@ -171,7 +171,7 @@ n1x typescript@5.7.2 --version
 2. **`.nvmrc`**（`lts/*` などのエイリアス対応）
 3. **`package.json` の `engines.node`**（SemVer レンジから適合する最新 LTS、該当 LTS がなければ最新安定版を選択）
 4. **グローバルデフォルト**（`~/.n1/default-version`、`n1 node use -g` で設定）
-5. **未設定時フォールバック**: 最新 LTS を自動解決・取得
+5. **未設定時フォールバック**: 最新 LTS を自動解決・取得し、初回実行時にグローバルデフォルト（`~/.n1/default-version`）として自動保存する（`n1 node use -g <version>` で変更可能、stderr に初回のみ通知）
 
 各ディレクトリ内で 1 → 2 → 3 の順に確認し、見つからなければ親ディレクトリへ遡ります。
 
