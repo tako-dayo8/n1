@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -20,6 +21,7 @@ func newNodeCmd(opts Options) *cobra.Command {
 		newNodeUseCmd(opts),
 		newNodeListCmd(opts),
 		newNodeInstallCmd(),
+		newNodeUninstallCmd(opts),
 	)
 
 	return cmd
@@ -75,4 +77,65 @@ func newNodeInstallCmd() *cobra.Command {
 			return nil
 		},
 	}
+}
+
+func newNodeUninstallCmd(opts Options) *cobra.Command {
+	var force bool
+
+	cmd := &cobra.Command{
+		Use:     "uninstall <version...>",
+		Aliases: []string{"rm", "remove"},
+		Short:   "Uninstall one or more locally installed Node.js versions",
+		Args:    cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 0 {
+				return errors.New(`missing Node.js version (usage: n1 node uninstall <version...>, e.g. "n1 node uninstall 22")`)
+			}
+
+			workDir := opts.WorkDir
+			if workDir == "" {
+				var err error
+				workDir, err = os.Getwd()
+				if err != nil {
+					return fmt.Errorf("get working directory: %w", err)
+				}
+			}
+
+			cfg, err := config.Load()
+			if err != nil {
+				return fmt.Errorf("load config: %w", err)
+			}
+
+			mgr := toolchain.NewManager(cfg)
+			res, err := mgr.Uninstall(args, toolchain.UninstallOptions{
+				WorkDir: workDir,
+				Force:   force,
+			})
+			if err != nil {
+				return err
+			}
+
+			out := cmd.OutOrStdout()
+			for _, item := range res.Removed {
+				if _, err := fmt.Fprintf(out, "Uninstalled Node.js v%s\n", item.Version); err != nil {
+					return err
+				}
+			}
+
+			if res.RemovedDefault {
+				if _, err := fmt.Fprintf(
+					cmd.ErrOrStderr(),
+					"Warning: removed global default Node.js v%s; run \"n1 node use -g <version>\" to set a new default\n",
+					res.DefaultVersion,
+				); err != nil {
+					return err
+				}
+			}
+
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "Force uninstall even if the version is active or global default")
+	return cmd
 }
