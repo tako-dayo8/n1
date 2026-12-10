@@ -149,6 +149,10 @@ func (m *Manager) Upgrade(ctx context.Context, opts Options) (*Result, error) {
 		return nil, err
 	}
 
+	if err := checkExecutableDirWritable(exePath, m.configuredBinDir()); err != nil {
+		return nil, err
+	}
+
 	archiveName, err := platform.archiveName(targetVer)
 	if err != nil {
 		return nil, err
@@ -201,6 +205,9 @@ func (m *Manager) Upgrade(ctx context.Context, opts Options) (*Result, error) {
 
 	m.logProgress("Replacing binary at %s...", exePath)
 	if err := replaceBinary(extractedBin, exePath); err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return nil, formatPermissionError(exePath, m.configuredBinDir(), err)
+		}
 		return nil, fmt.Errorf("replace binary %s: %w", exePath, err)
 	}
 
@@ -484,6 +491,75 @@ func stageBinaryFile(srcPath, destDir, baseName string) (_ string, retErr error)
 		return "", fmt.Errorf("chmod temp binary %s: %w", stagedPath, err)
 	}
 	return stagedPath, nil
+}
+
+func (m *Manager) configuredBinDir() string {
+	if m == nil || m.Config == nil || strings.TrimSpace(m.Config.Home) == "" {
+		return ""
+	}
+	return m.Config.BinDir()
+}
+
+func checkExecutableDirWritable(exePath, binDir string) error {
+	exeDir := filepath.Dir(exePath)
+	info, err := os.Stat(exeDir)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return formatPermissionError(exePath, binDir, err)
+		}
+		return nil
+	}
+	if !info.IsDir() {
+		return nil
+	}
+
+	probe, err := os.CreateTemp(exeDir, ".n1.permcheck-*")
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return formatPermissionError(exePath, binDir, err)
+		}
+		return fmt.Errorf("check write permission in %s: %w", exeDir, err)
+	}
+	probePath := probe.Name()
+	_ = probe.Close()
+	_ = os.Remove(probePath)
+	return nil
+}
+
+func formatPermissionError(exePath, binDir string, err error) error {
+	return formatPermissionErrorForOS(runtime.GOOS, exePath, binDir, err)
+}
+
+func formatPermissionErrorForOS(goos, exePath, binDir string, err error) error {
+	binDir = strings.TrimSpace(binDir)
+	if binDir != "" && isPathInsideDir(binDir, exePath) {
+		return fmt.Errorf(
+			"permission denied updating %s: %w (check directory permissions on %s, or re-run with elevated privileges)",
+			exePath, err, filepath.Dir(exePath),
+		)
+	}
+	if goos == "windows" {
+		if binDir != "" {
+			return fmt.Errorf(
+				"permission denied updating %s: %w (re-run from an Administrator terminal, or install n1 into %s)",
+				exePath, err, binDir,
+			)
+		}
+		return fmt.Errorf(
+			"permission denied updating %s: %w (re-run from an Administrator terminal, or install n1 into a user-writable directory)",
+			exePath, err,
+		)
+	}
+	if binDir != "" {
+		return fmt.Errorf(
+			"permission denied updating %s: %w (re-run with elevated privileges, e.g. \"sudo n1 upgrade\", or install n1 into %s)",
+			exePath, err, binDir,
+		)
+	}
+	return fmt.Errorf(
+		"permission denied updating %s: %w (re-run with elevated privileges, e.g. \"sudo n1 upgrade\", or install n1 into a user-writable directory)",
+		exePath, err,
+	)
 }
 
 func (m *Manager) shouldSyncShims(exePath string) bool {

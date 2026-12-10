@@ -1903,3 +1903,292 @@ func TestContextCancellationAndConfigError(t *testing.T) {
 		assertTmpDirClean(t, cfg)
 	})
 }
+
+func TestPermissionGuidancePreDownload(t *testing.T) {
+	plat := selfupdate.Platform{GOOS: "linux", GOARCH: "amd64"}
+	newPayload := []byte("new-binary-0.2.0")
+	archive := buildReleaseArchive(t, plat, newPayload)
+	archName := archiveNameFor("0.2.0", plat)
+	sums := fmt.Sprintf("%s  %s\n", sha256Hex(archive), archName)
+
+	setupServer := func(t *testing.T) *mockReleaseServer {
+		t.Helper()
+		return newStandardReleaseServer(t, "v0.2.0", map[string][]byte{
+			"/releases/download/v0.2.0/" + archName:    archive,
+			"/releases/download/v0.2.0/SHA256SUMS.txt": []byte(sums),
+		})
+	}
+
+	skipIfCannotEnforceReadOnlyDir := func(t *testing.T) {
+		t.Helper()
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX directory permission modes are not enforced on Windows")
+		}
+		if os.Geteuid() == 0 {
+			t.Skip("skipping read-only directory permission test when running as root")
+		}
+	}
+
+	makeReadOnly := func(t *testing.T, dir string) {
+		t.Helper()
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatalf("chmod %s read-only: %v", dir, err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(dir, 0o755)
+		})
+	}
+
+	t.Run("read-only target dir outside BinDir fails pre-download with sudo and BinDir guidance", func(t *testing.T) {
+		skipIfCannotEnforceReadOnlyDir(t)
+
+		srv := setupServer(t)
+		cfg := newTestConfig(t, srv.baseURL+"/releases")
+		externalDir := filepath.Join(t.TempDir(), "usr-local-bin")
+		exePath := filepath.Join(externalDir, "n1")
+		origContent := []byte("old-binary-0.1.0")
+		writeFakeBinary(t, exePath, origContent)
+		makeReadOnly(t, externalDir)
+
+		mgr := selfupdate.NewManager(cfg)
+		mgr.Client = srv.srv.Client()
+		mgr.Platform = plat
+
+		_, err := mgr.Upgrade(context.Background(), selfupdate.Options{
+			CurrentVersion: "0.1.0",
+			TargetVersion:  "",
+			ExecutablePath: exePath,
+			SyncShims:      true,
+		})
+		if err == nil {
+			t.Fatalf("expected permission error, got nil")
+		}
+		if !errors.Is(err, os.ErrPermission) {
+			t.Errorf("err = %v, want errors.Is(err, os.ErrPermission)", err)
+		}
+		if srv.checksumHits.Load() != 0 || srv.downloadHits.Load() != 0 {
+			t.Errorf("expected 0 download requests before permission failure (checksum=%d, archive=%d)",
+				srv.checksumHits.Load(), srv.downloadHits.Load())
+		}
+		if srv.latestHits.Load() != 1 {
+			t.Errorf("latestHits = %d, want 1", srv.latestHits.Load())
+		}
+		errMsg := err.Error()
+		if !strings.Contains(errMsg, "sudo n1 upgrade") {
+			t.Errorf("error message %q should mention \"sudo n1 upgrade\"", errMsg)
+		}
+		if !strings.Contains(errMsg, cfg.BinDir()) {
+			t.Errorf("error message %q should mention cfg.BinDir() (%q)", errMsg, cfg.BinDir())
+		}
+		got, readErr := os.ReadFile(exePath)
+		if readErr != nil {
+			t.Fatalf("read original binary: %v", readErr)
+		}
+		if !bytes.Equal(got, origContent) {
+			t.Errorf("original binary was modified unexpectedly")
+		}
+		assertTmpDirClean(t, cfg)
+	})
+
+	t.Run("read-only target dir inside BinDir fails pre-download with directory permissions guidance", func(t *testing.T) {
+		skipIfCannotEnforceReadOnlyDir(t)
+
+		srv := setupServer(t)
+		cfg := newTestConfig(t, srv.baseURL+"/releases")
+		exePath := filepath.Join(cfg.BinDir(), "n1")
+		origContent := []byte("old-binary-0.1.0")
+		writeFakeBinary(t, exePath, origContent)
+		makeReadOnly(t, cfg.BinDir())
+
+		mgr := selfupdate.NewManager(cfg)
+		mgr.Client = srv.srv.Client()
+		mgr.Platform = plat
+
+		_, err := mgr.Upgrade(context.Background(), selfupdate.Options{
+			CurrentVersion: "0.1.0",
+			TargetVersion:  "0.2.0",
+			ExecutablePath: exePath,
+			SyncShims:      true,
+		})
+		if err == nil {
+			t.Fatalf("expected permission error, got nil")
+		}
+		if !errors.Is(err, os.ErrPermission) {
+			t.Errorf("err = %v, want errors.Is(err, os.ErrPermission)", err)
+		}
+		if srv.checksumHits.Load() != 0 || srv.downloadHits.Load() != 0 {
+			t.Errorf("expected 0 download requests before permission failure (checksum=%d, archive=%d)",
+				srv.checksumHits.Load(), srv.downloadHits.Load())
+		}
+		errMsg := err.Error()
+		if !strings.Contains(errMsg, "directory permissions") {
+			t.Errorf("error message %q should mention directory permissions", errMsg)
+		}
+		if strings.Contains(errMsg, "install n1 into") {
+			t.Errorf("error message %q should not tell user to reinstall into BinDir when binary is already inside BinDir", errMsg)
+		}
+		got, readErr := os.ReadFile(exePath)
+		if readErr != nil {
+			t.Fatalf("read original binary: %v", readErr)
+		}
+		if !bytes.Equal(got, origContent) {
+			t.Errorf("original binary was modified unexpectedly")
+		}
+		assertTmpDirClean(t, cfg)
+	})
+
+	t.Run("symlink into read-only external dir fails pre-download", func(t *testing.T) {
+		skipIfCannotEnforceReadOnlyDir(t)
+
+		srv := setupServer(t)
+		cfg := newTestConfig(t, srv.baseURL+"/releases")
+		externalDir := filepath.Join(t.TempDir(), "opt-bin")
+		realExe := filepath.Join(externalDir, "n1")
+		writeFakeBinary(t, realExe, []byte("old-binary-0.1.0"))
+
+		linkDir := filepath.Join(t.TempDir(), "user-links")
+		if err := os.MkdirAll(linkDir, 0o755); err != nil {
+			t.Fatalf("mkdir linkDir: %v", err)
+		}
+		linkExe := filepath.Join(linkDir, "n1")
+		if err := os.Symlink(realExe, linkExe); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		makeReadOnly(t, externalDir)
+
+		mgr := selfupdate.NewManager(cfg)
+		mgr.Client = srv.srv.Client()
+		mgr.Platform = plat
+
+		_, err := mgr.Upgrade(context.Background(), selfupdate.Options{
+			CurrentVersion: "0.1.0",
+			TargetVersion:  "0.2.0",
+			ExecutablePath: linkExe,
+		})
+		if err == nil {
+			t.Fatalf("expected permission error for symlink target in read-only dir, got nil")
+		}
+		if !errors.Is(err, os.ErrPermission) {
+			t.Errorf("err = %v, want errors.Is(err, os.ErrPermission)", err)
+		}
+		if srv.checksumHits.Load() != 0 || srv.downloadHits.Load() != 0 {
+			t.Errorf("expected 0 download requests before permission failure (checksum=%d, archive=%d)",
+				srv.checksumHits.Load(), srv.downloadHits.Load())
+		}
+		errMsg := err.Error()
+		if !strings.Contains(errMsg, "sudo n1 upgrade") || !strings.Contains(errMsg, cfg.BinDir()) {
+			t.Errorf("error message %q should mention sudo n1 upgrade and %q", errMsg, cfg.BinDir())
+		}
+	})
+
+	t.Run("CheckOnly and AlreadyLatest succeed when target directory is read-only", func(t *testing.T) {
+		skipIfCannotEnforceReadOnlyDir(t)
+
+		locations := []struct {
+			name   string
+			exeFor func(t *testing.T, cfg *config.Config) (exePath, dir string)
+		}{
+			{
+				name: "outside BinDir",
+				exeFor: func(t *testing.T, _ *config.Config) (string, string) {
+					dir := filepath.Join(t.TempDir(), "usr-local-bin")
+					return filepath.Join(dir, "n1"), dir
+				},
+			},
+			{
+				name: "inside BinDir",
+				exeFor: func(_ *testing.T, cfg *config.Config) (string, string) {
+					return filepath.Join(cfg.BinDir(), "n1"), cfg.BinDir()
+				},
+			},
+		}
+
+		for _, loc := range locations {
+			t.Run(loc.name, func(t *testing.T) {
+				srv := setupServer(t)
+				cfg := newTestConfig(t, srv.baseURL+"/releases")
+				exePath, dir := loc.exeFor(t, cfg)
+				writeFakeBinary(t, exePath, []byte("existing-binary"))
+				makeReadOnly(t, dir)
+
+				mgr := selfupdate.NewManager(cfg)
+				mgr.Client = srv.srv.Client()
+				mgr.Platform = plat
+
+				checkRes, err := mgr.Upgrade(context.Background(), selfupdate.Options{
+					CurrentVersion: "0.1.0",
+					TargetVersion:  "",
+					ExecutablePath: exePath,
+					CheckOnly:      true,
+				})
+				if err != nil {
+					t.Fatalf("CheckOnly failed on read-only dir: %v", err)
+				}
+				if !checkRes.CheckOnly || checkRes.Upgraded || checkRes.AlreadyLatest || checkRes.TargetVersion != "0.2.0" {
+					t.Errorf("unexpected CheckOnly result: %+v", checkRes)
+				}
+
+				latestRes, err := mgr.Upgrade(context.Background(), selfupdate.Options{
+					CurrentVersion: "0.2.0",
+					TargetVersion:  "",
+					ExecutablePath: exePath,
+					CheckOnly:      false,
+				})
+				if err != nil {
+					t.Fatalf("AlreadyLatest failed on read-only dir: %v", err)
+				}
+				if !latestRes.AlreadyLatest || latestRes.Upgraded || latestRes.TargetVersion != "0.2.0" {
+					t.Errorf("unexpected AlreadyLatest result: %+v", latestRes)
+				}
+
+				if srv.checksumHits.Load() != 0 || srv.downloadHits.Load() != 0 {
+					t.Errorf("expected 0 downloads for CheckOnly/AlreadyLatest (checksum=%d, archive=%d)",
+						srv.checksumHits.Load(), srv.downloadHits.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("writable target dir cleans up permission probe file", func(t *testing.T) {
+		srv := setupServer(t)
+		cfg := newTestConfig(t, srv.baseURL+"/releases")
+		exeDir := filepath.Join(t.TempDir(), "writable-bin")
+		exePath := filepath.Join(exeDir, hostExeName("n1"))
+		writeFakeBinary(t, exePath, []byte("old-binary-0.1.0"))
+
+		mgr := selfupdate.NewManager(cfg)
+		mgr.Client = srv.srv.Client()
+		mgr.Platform = plat
+
+		res, err := mgr.Upgrade(context.Background(), selfupdate.Options{
+			CurrentVersion: "0.1.0",
+			TargetVersion:  "0.2.0",
+			ExecutablePath: exePath,
+			SyncShims:      false,
+		})
+		if err != nil {
+			t.Fatalf("Upgrade failed: %v", err)
+		}
+		if !res.Upgraded {
+			t.Fatalf("Upgraded = false, want true")
+		}
+
+		entries, err := os.ReadDir(exeDir)
+		if err != nil {
+			t.Fatalf("readdir %s: %v", exeDir, err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".n1.permcheck-") {
+				t.Errorf("leftover permission probe file found: %s", entry.Name())
+			}
+		}
+		if len(entries) != 1 || entries[0].Name() != hostExeName("n1") {
+			names := make([]string, 0, len(entries))
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			t.Errorf("unexpected entries in target dir %s: %v", exeDir, names)
+		}
+		assertTmpDirClean(t, cfg)
+	})
+}
