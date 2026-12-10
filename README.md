@@ -101,7 +101,7 @@ n1 init my-app
 cd my-app
 
 # 2. Pin a Node.js version (auto-downloads if not installed)
-n1 use 22
+n1 node use 22
 node -v
 
 # 3. Add dependencies (updates package.json, n1.lock, and node_modules)
@@ -131,10 +131,12 @@ n1x typescript@5.7.2 --version
 
 | Command | Description |
 | :--- | :--- |
-| `n1 use <version>` | Install (if needed) and pin the resolved Node.js version in `.node-version` |
-| `n1 use -g <version>` (`--global`) | Install (if needed) and set the global default version (`~/.n1/default-version`) |
+| `n1 node use <version>` | Install (if needed) and pin the resolved Node.js version in `.node-version` |
+| `n1 node use -g <version>` (`--global`) | Install (if needed) and set the global default version (`~/.n1/default-version`) |
 | `n1 node install <version...>` (`n1 node i`) | Download and install one or more Node.js versions without switching (e.g. `n1 node install 22 24 lts`) |
-| `n1 list` (`n1 ls`) `[--installed] [--lts] [--all]` | List locally `Installed:` and remote `Available:` Node.js versions |
+| `n1 node list` (`n1 node ls`) `[--installed] [--lts] [--all]` | List locally `Installed:` and remote `Available:` Node.js versions |
+
+> **Deprecation note**: Top-level `n1 use` is deprecated and kept as a transitional alias to `n1 node use` (scheduled for removal in Phase 2).
 
 ### Package Management
 
@@ -143,6 +145,7 @@ n1x typescript@5.7.2 --version
 | `n1 add <pkg...> [-D\|--save-dev]` | Resolve packages and update `package.json`, `n1.lock`, and `node_modules` |
 | `n1 install` (`n1 i`) `[--frozen-lockfile]` | Materialize `node_modules` from `n1.lock` / `package.json` (`--frozen-lockfile` fails on missing or mismatched lockfile) |
 | `n1 remove <pkg...>` (`n1 rm`) | Remove packages and prune orphaned transitive dependencies from `package.json`, `n1.lock`, and `node_modules` |
+| `n1 list` (`n1 ls`) | List project direct dependencies (`dependencies` / `devDependencies`) and their resolved versions from `n1.lock` |
 
 ### Execution & Shims
 
@@ -158,12 +161,12 @@ n1x typescript@5.7.2 --version
 
 ## Automatic Node.js Version Detection
 
-When running `node`, `n1 run`, `n1x`, or `n1 list`, `n1` walks upward from the current directory and resolves the Node.js version in the following priority order:
+When running `node`, `n1 run`, `n1x`, or `n1 node list`, `n1` walks upward from the current directory and resolves the Node.js version in the following priority order:
 
 1. **`.node-version`** (first line, optional leading `v`)
 2. **`.nvmrc`** (supports aliases such as `lts/*`)
 3. **`package.json` (`engines.node`)** (SemVer range; prefers the latest matching LTS release, falling back to the latest matching stable release)
-4. **Global default** (`~/.n1/default-version`, set via `n1 use -g`)
+4. **Global default** (`~/.n1/default-version`, set via `n1 node use -g`)
 5. **Fallback**: Automatically resolves and installs the latest LTS release
 
 Within each directory, checks run in order `1 -> 2 -> 3` before moving to the parent directory.
