@@ -29,7 +29,7 @@
 - **`node_modules` 配置**: `Resolver` / `Store` / `Linker` インターフェースで分離。Phase 1 は `HoistedLinker`（フラット＋衝突時ネスト、ハードリンク＋コピーフォールバック）とし、Phase 2 以降で Strict（pnpm 型）へ変更・選択式対応可能にする
 - **MVP 互換ライン**: `.bin` 生成は MVP 対応、`optionalDependencies`（`os`/`cpu` フィルタ含む）・`peerDependencies`・ライフサイクルスクリプト・`pre/post` フックは Phase 2 以降
 - **シム・実行構成**: 透過シムは `node` のみ。パッケージ即実行は独立コマンド `n1x`（`~/.n1/bin/n1x -> n1`、`uv`/`uvx` 方式、`n1 x` と実装共有）。`npx` / `npm` シムは作成しない
-- **Node 自動検出優先順位**: `.node-version` → `.nvmrc` → `package.json (engines.node)` → `~/.n1/default-version`（`n1 use -g`）→ 未設定時は最新 LTS 自動取得
+- **Node 自動検出優先順位**: `.node-version` → `.nvmrc` → `package.json (engines.node)` → `~/.n1/default-version`（`n1 node use -g`）→ 未設定時は最新 LTS 自動取得
 - **仕様書**: `.agent/docs/SPEC.md` に集約管理
 
 ## 開発環境メモ
@@ -65,3 +65,4 @@
 | 2026-12-08 | CI/CD Phase 1（`.github/workflows/{ci,release}.yml`, `.golangci.yml`, `.github/dependabot.yml`, `scripts/install.{sh,ps1}`, `README{,_JA}.md`）を `/swarm` 並列実装・1対1レビュー・独立テスト・統合ゲートまで完了（Action バージョンは `checkout@v7` / `setup-go@v7` / `golangci-lint-action@v9` / `attest-build-provenance@v4` に統一） | Go/Node 不要のワンライナー導入と 3 OS 品質ゲート・6 ターゲット自動リリース基盤を整備するため |
 | 2026-12-08 | GitHub Actions `ci.yml` 全ジョブグリーン化（`golangci-lint v2.15.0`、テストモック `-race` 解消、Windows `os.SameFile` & `DefaultPackageName` 対応）、`v0.1.0-rc.1` 実環境ワンライナーインストール疎通、および初回正式版 `v0.1.0` タグ公開まで完了（**CI/CD Phase 1 完了**） | 実リモート環境で CI・CD・配布インストーラの一気通貫動作を確認し、正式版配布（`/releases/latest/download/install.{sh,ps1}`）を有効化するため |
 | 2026-12-08 | OSS 外枠・コミュニティ基盤を整備（`CONTRIBUTING.md` / `CONTRIBUTING_JA.md` / `CODE_OF_CONDUCT.md` / `SECURITY.md` / `.github/ISSUE_TEMPLATE/{bug_report,feature_request,config}.yml` / `.github/PULL_REQUEST_TEMPLATE.md` / `.github/release.yml` / `.gitignore`）。あわせて `v0.1.0` 以降のブランチ→PR 運用方針、GitHub Private Vulnerability Reporting 窓口（個人メール非公開）、および AI 支援 PR の理解・検証・開示ポリシーを確定 | 次フェーズ実装前にプロジェクトのルール・協力の仕方・リリースノート分類・リポジトリ衛生を固めるため |
+| 2026-12-10 | Node.js 管理コマンドを `n1 node <subcommand>`（`n1 node use`, `n1 node list`/`ls`, `n1 node install`/`i`）へ統一し、トップレベル `n1 list`/`ls` をプロジェクトのパッケージ一覧表示（直接依存＋`n1.lock` 解決済みバージョン）に変更。旧 `n1 use` は `stderr` 非推奨警告付きエイリアスとして移行期間中維持し、Phase 2 で完全廃止する方針を確定（ブランチ: `refactor/cli-node-namespace`） | Node ランタイム管理とパッケージ管理のコマンド責務を明確に分離し、Phase 2 の `n1 list -g` / `n1 node uninstall` と自然に整合させるため |

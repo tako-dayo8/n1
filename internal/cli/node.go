@@ -10,13 +10,15 @@ import (
 	"github.com/tako-dayo8/n1/internal/toolchain"
 )
 
-func newNodeCmd() *cobra.Command {
+func newNodeCmd(opts Options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "node",
 		Short: "Manage Node.js runtimes",
 	}
 
 	cmd.AddCommand(
+		newNodeUseCmd(opts),
+		newNodeListCmd(opts),
 		newNodeInstallCmd(),
 	)
 
@@ -28,8 +30,12 @@ func newNodeInstallCmd() *cobra.Command {
 		Use:     "install <version...>",
 		Aliases: []string{"i"},
 		Short:   "Download and install one or more Node.js versions without switching",
-		Args:    cobra.MinimumNArgs(1),
+		Args:    cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 0 {
+				return errors.New(`missing Node.js version (usage: n1 node install <version...>, e.g. "n1 node install 22 lts")`)
+			}
+
 			specs := make([]string, 0, len(args))
 			seenSpecs := make(map[string]bool, len(args))
 			for _, arg := range args {
