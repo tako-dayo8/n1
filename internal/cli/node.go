@@ -10,13 +10,15 @@ import (
 	"github.com/tako-dayo8/n1/internal/toolchain"
 )
 
-func newNodeCmd() *cobra.Command {
+func newNodeCmd(opts Options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "node",
 		Short: "Manage Node.js runtimes",
 	}
 
 	cmd.AddCommand(
+		newNodeUseCmd(opts),
+		newNodeListCmd(opts),
 		newNodeInstallCmd(),
 	)
 

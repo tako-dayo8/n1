@@ -101,7 +101,7 @@ n1 init my-app
 cd my-app
 
 # 2. Node.js バージョンをピン留め（未導入なら自動取得）
-n1 use 22
+n1 node use 22
 node -v
 
 # 3. パッケージを追加（package.json / n1.lock / node_modules を更新）
@@ -131,10 +131,12 @@ n1x typescript@5.7.2 --version
 
 | コマンド | 説明 |
 | :--- | :--- |
-| `n1 use <version>` | 指定バージョンを取得・展開し、カレントディレクトリの `.node-version` にピン留め |
-| `n1 use -g <version>` (`--global`) | 指定バージョンを取得・展開し、グローバルデフォルト（`~/.n1/default-version`）を更新 |
+| `n1 node use <version>` | 指定バージョンを取得・展開し、カレントディレクトリの `.node-version` にピン留め |
+| `n1 node use -g <version>` (`--global`) | 指定バージョンを取得・展開し、グローバルデフォルト（`~/.n1/default-version`）を更新 |
 | `n1 node install <version...>` (`n1 node i`) | 1つ以上の Node.js バージョンを切り替えずに事前ダウンロード・展開（例: `n1 node install 22 24 lts`） |
-| `n1 list` (`n1 ls`) `[--installed] [--lts] [--all]` | 導入済み（`Installed:`）と取得可能（`Available:`）な Node.js バージョン一覧を表示 |
+| `n1 node list` (`n1 node ls`) `[--installed] [--lts] [--all]` | 導入済み（`Installed:`）と取得可能（`Available:`）な Node.js バージョン一覧を表示 |
+
+> **非推奨について**: トップレベルの `n1 use` は非推奨となり、移行期間中は `n1 node use` へのエイリアスとして動作します（Phase 2 で完全廃止予定）。
 
 ### パッケージ管理
 
@@ -143,6 +145,7 @@ n1x typescript@5.7.2 --version
 | `n1 add <pkg...> [-D\|--save-dev]` | パッケージを解決し `package.json`・`n1.lock`・`node_modules` を更新 |
 | `n1 install` (`n1 i`) `[--frozen-lockfile]` | `n1.lock` / `package.json` から `node_modules` を構築（`--frozen-lockfile` はロック不一致・欠損時に失敗） |
 | `n1 remove <pkg...>` (`n1 rm`) | 指定パッケージと孤立した間接依存を `package.json`・`n1.lock`・`node_modules` から削除 |
+| `n1 list` (`n1 ls`) | プロジェクトの直接依存（`dependencies` / `devDependencies`）と `n1.lock` の解決済みバージョン一覧を表示 |
 
 ### スクリプト実行・シム
 
@@ -158,12 +161,12 @@ n1x typescript@5.7.2 --version
 
 ## Node.js バージョン自動検出
 
-`node` シム、`n1 run`、`n1x`、`n1 list` 実行時、カレントディレクトリから親ディレクトリ方向へ以下の優先順位でバージョンを検出します：
+`node` シム、`n1 run`、`n1x`、`n1 node list` 実行時、カレントディレクトリから親ディレクトリ方向へ以下の優先順位でバージョンを検出します：
 
 1. **`.node-version`**（先頭行を読み取り、先頭の `v` は任意）
 2. **`.nvmrc`**（`lts/*` などのエイリアス対応）
 3. **`package.json` の `engines.node`**（SemVer レンジから適合する最新 LTS、該当 LTS がなければ最新安定版を選択）
-4. **グローバルデフォルト**（`~/.n1/default-version`、`n1 use -g` で設定）
+4. **グローバルデフォルト**（`~/.n1/default-version`、`n1 node use -g` で設定）
 5. **未設定時フォールバック**: 最新 LTS を自動解決・取得
 
 各ディレクトリ内で 1 → 2 → 3 の順に確認し、見つからなければ親ディレクトリへ遡ります。

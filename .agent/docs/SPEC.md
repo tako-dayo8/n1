@@ -1,7 +1,7 @@
 # n1 設計・要件仕様書 (SPEC.md)
 
 - **対象フェーズ**: Phase 1 (MVP)
-- **最終更新日**: 2026-12-07
+- **最終更新日**: 2026-12-10
 - **ステータス**: 確定（実装着手可能）
 
 ---
@@ -59,7 +59,7 @@
 
 ```text
 <project-root>/
-├── .node-version                   # n1 use が書き込むバージョンピン（例: 22.11.0）
+├── .node-version                   # n1 node use が書き込むバージョンピン（例: 22.11.0）
 ├── package.json                    # 標準 npm package.json
 ├── n1.lock                         # n1 独自ロックファイル（TOML 形式）
 └── node_modules/                   # Hoisted レイアウト＋ハードリンク
@@ -120,11 +120,13 @@
 
 | コマンド | 動作仕様 |
 | :--- | :--- |
-| `n1 use <version>` | 指定バージョンを解決し、未インストールなら取得・検証・展開する。カレントディレクトリの `.node-version` に解決済み厳密バージョン（例: `22.11.0`）を書き込む。 |
-| `n1 use -g <version>` / `--global` | 上記と同様に取得・展開し、`~/.n1/default-version` を更新する。 |
+| `n1 node use <version>` | 指定バージョンを解決し、未インストールなら取得・検証・展開する。カレントディレクトリの `.node-version` に解決済み厳密バージョン（例: `22.11.0`）を書き込む。 |
+| `n1 node use -g <version>` / `--global` | 上記と同様に取得・展開し、`~/.n1/default-version` を更新する。 |
 | `n1 node install <version...>` (`n1 node i <version...>`) | 指定された1つ以上の Node.js バージョン（例: `n1 node install 22 23 24 lts`）を順に解決・重複除外しながら取得・検証・展開する。`.node-version` や `~/.n1/default-version` は書き換えない（事前ダウンロード専用）。 |
-| `n1 list` (`n1 ls`) `[--installed] [--lts] [--all]` | セクション分割表示（`Installed:` / `Available (latest per major):`）。`Installed:` にローカル導入済み一覧とアクティブ表示（`* v<ver> (active: <source>)`）および LTS 名を表示し、`Available:` に未導入のダウンロード可能版（デフォルトは v18 以降の各メジャー最新**安定版**、プレリリース除外・重複除外）を表示する。`--installed` でローカルのみ、`--lts` で LTS のみ、`--all` でプレリリースや過去の全パッチ版まで表示。オフライン時はローカル分を表示しつつオフライン注記を出す。 |
+| `n1 node list` (`n1 node ls`) `[--installed] [--lts] [--all]` | セクション分割表示（`Installed:` / `Available (latest per major):`）。`Installed:` にローカル導入済み一覧とアクティブ表示（`* v<ver> (active: <source>)`）および LTS 名を表示し、`Available:` に未導入のダウンロード可能版（デフォルトは v18 以降の各メジャー最新**安定版**、プレリリース除外・重複除外）を表示する。`--installed` でローカルのみ、`--lts` で LTS のみ、`--all` でプレリリースや過去の全パッチ版まで表示。オフライン時はローカル分を表示しつつオフライン注記を出す。 |
 | `n1 setup [--no-modify-path]` | `~/.n1` の必要ディレクトリを作成し、`~/.n1/bin/` にシム（`node`, `n1x`、Step 3）を配置する。ユーザーのシェル（`bash` / `zsh` / `fish` / POSIX `.profile`、Windows はユーザー環境変数 `Path`）へ `~/.n1/bin` の PATH 設定を冪等に自動追記する（`--no-modify-path` 指定時は手動案内のみ表示）。 |
+
+> **移行互換性（非推奨エイリアス）**: 旧トップレベルコマンド `n1 use <version> [-g|--global]` は `n1 node use` への非推奨エイリアスとして維持し、実行時に `stderr` へ非推奨警告を出力して委譲する（Phase 2 で完全廃止予定）。
 
 ---
 
@@ -138,6 +140,7 @@
 | `n1 add <pkg...> [-D\|--save-dev]` | 指定パッケージ（`<name>` または `<name>@<range-or-version>`）のメタデータを取得・解決し、`package.json`（`dependencies` または `-D` 時は `devDependencies`）へ追加する。依存ツリー全体を再解決して `n1.lock` を更新し、並列 DL＆展開＆リンクで `node_modules` を最新化する。 |
 | `n1 install` (`n1 i`) `[--frozen-lockfile]` | プロジェクトの `node_modules` を構築する。<br>1. `n1.lock` が存在し、`package.json` の依存宣言（`dependencies` + `devDependencies`）と `[root]` スナップショットが一致していれば、ロック通り並列 DL＆リンクを実行。<br>2. `n1.lock` と `package.json` に差分がある、または `n1.lock` が存在しない場合：<br>　- 通常時: 自動で再解決し `n1.lock` を更新してから構築。<br>　- `--frozen-lockfile` 指定時: ロック不一致／欠損エラーとして終了コード 1 で終了。 |
 | `n1 remove <pkg...>` (`n1 rm`) | `package.json` の `dependencies` / `devDependencies` から指定パッケージを削除し、依存グラフを再解決する。不要になった孤立間接依存も含めて `n1.lock` と `node_modules` から削除する。 |
+| `n1 list` (`n1 ls`) | カレントプロジェクト（親探索で特定した `package.json`）の直接依存（`Dependencies:` / `DevDependencies:`）をパッケージ名昇順で一覧表示する。`n1.lock` が存在する場合は解決済みバージョン（`<name> <range> -> <resolved>`）を併記し、未解決・ロック不在時は `(not installed)` と表示する。依存が 0 件の場合は `Dependencies:` 配下に `(none)` を表示する（Phase 2 で `-g` / `--global` によるグローバルパッケージ一覧表示を拡張予定）。 |
 
 #### レジストリ取得・キャッシュ・検証
 
@@ -278,7 +281,7 @@ tsserver = "bin/tsserver"
 ├── cmd/n1/main.go                  # エントリポイント（argv[0] シム判定 → CLI 起動）
 ├── internal/
 │   ├── config/                     # N1_HOME, ミラー/レジストリURL, パス解決, ディレクトリ初期化
-│   ├── cli/                        # Cobra コマンド定義（use, list, setup, init, add, install, remove, run, x）
+│   ├── cli/                        # Cobra コマンド定義（node {use,list,install}, setup, init, add, install, remove, list, run, x, 非推奨 use）
 │   ├── shim/                       # argv[0] 判定、Unix exec / Windows 子プロセス実行、シム生成
 │   ├── toolchain/                  # Node index 取得、バージョン自動検出、DL/SHA256検証/展開、list/use
 │   ├── project/                    # package.json 読み書き、プロジェクトルート探索
@@ -313,7 +316,7 @@ tsserver = "bin/tsserver"
   - `${N1_NODE_MIRROR}/index.json` 取得・キャッシュ、`SHASUMS256.txt` 検証、`.tar.gz` / `.zip` の Zip Slip 防御付きアトミック展開
   - バージョン解決（厳密・部分指定・`lts`/`latest`・SemVer レンジ）
   - 優先順位付き自動検出（`.node-version` → `.nvmrc` → `package.json engines.node` → `~/.n1/default-version` → 最新 LTS）
-  - `n1 use <ver>`（`-g` 対応）および `n1 list`
+  - `n1 node use <ver>`（`-g` 対応）および `n1 node list`（移行用の非推奨エイリアス `n1 use` を含む）
 - **完了条件 (DoD)**:
   - ローカル HTTP モックサーバー（`N1_NODE_MIRROR`）を用いたテストで、ダウンロード・SHA256 検証失敗時の拒否・アトミック展開・優先順位検出・`use`/`list` が全件パスする。
 
@@ -343,6 +346,6 @@ tsserver = "bin/tsserver"
 - **実装内容**:
   - `n1 run <script> [args...]`（`PATH` に `node_modules/.bin` と選択中 Node を先頭追加、引数なし時の一覧表示、終了コード透過）
   - `n1x <pkg>[@<ver>] [args...]` および `n1 x`（ローカル `node_modules/.bin` 優先 → 未存在時は `~/.n1/cache/x/` へ一時インストール＆実行）
-  - エンドツーエンド結合テスト（`n1 init` → `n1 use` → `n1 add` → `n1 run` → `n1x` → `node` シムの一連フロー）
+  - エンドツーエンド結合テスト（`n1 init` → `n1 node use` → `n1 add` → `n1 list` → `n1 run` → `n1x` → `node` シムの一連フロー）
 - **完了条件 (DoD)**:
   - 全マイルストーンを通じた結合テストと `go test -race ./...` がクリーンに通過し、クロスコンパイル（`linux`, `darwin`, `windows`）のビルド成功を確認する。
