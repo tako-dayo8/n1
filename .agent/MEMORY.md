@@ -23,7 +23,7 @@
 
 ## 技術選定・アーキテクチャ前提
 
-- **実装言語**: Go（ローカル環境: `go 1.27.4`、モジュール: `github.com/tako-dayo8/n1`）
+- **実装言語**: Go（`go.mod`: `go 1.27.5`、モジュール: `github.com/tako-dayo8/n1`）
 - **外部ライブラリ方針**: Cobra・TOML パーサ・SemVer 等、一般的な Go エコシステムを積極的に活用する
 - **ロックファイル (`n1.lock`)**: TOML 形式。物理パス非依存の論理依存グラフを記録（`[root]` スナップショット＋ソート済み `[[packages]]`）
 - **`node_modules` 配置**: `Resolver` / `Store` / `Linker` インターフェースで分離。Phase 1 は `HoistedLinker`（フラット＋衝突時ネスト、ハードリンク＋コピーフォールバック）とし、Phase 2 以降で Strict（pnpm 型）へ変更・選択式対応可能にする
@@ -67,3 +67,4 @@
 | 2026-12-08 | OSS 外枠・コミュニティ基盤を整備（`CONTRIBUTING.md` / `CONTRIBUTING_JA.md` / `CODE_OF_CONDUCT.md` / `SECURITY.md` / `.github/ISSUE_TEMPLATE/{bug_report,feature_request,config}.yml` / `.github/PULL_REQUEST_TEMPLATE.md` / `.github/release.yml` / `.gitignore`）。あわせて `v0.1.0` 以降のブランチ→PR 運用方針、GitHub Private Vulnerability Reporting 窓口（個人メール非公開）、および AI 支援 PR の理解・検証・開示ポリシーを確定 | 次フェーズ実装前にプロジェクトのルール・協力の仕方・リリースノート分類・リポジトリ衛生を固めるため |
 | 2026-12-10 | Node.js 管理コマンドを `n1 node <subcommand>`（`n1 node use`, `n1 node list`/`ls`, `n1 node install`/`i`）へ統一し、トップレベル `n1 list`/`ls` をプロジェクトのパッケージ一覧表示（直接依存＋`n1.lock` 解決済みバージョン）に変更。旧 `n1 use` は `stderr` 非推奨警告付きエイリアスとして移行期間中維持し、Phase 2 で完全廃止する方針を確定（ブランチ: `refactor/cli-node-namespace`） | Node ランタイム管理とパッケージ管理のコマンド責務を明確に分離し、Phase 2 の `n1 list -g` / `n1 node uninstall` と自然に整合させるため |
 | 2026-12-10 | Node.js バージョン未設定時の最新 LTS フォールバック仕様を改善（ブランチ `feat/auto-default-lts`）：`EnsureActive` の初回成功時に `~/.n1/default-version` へ自動保存し初回のみ `stderr` に案内（`n1 node use -g <version>` で変更可能）を出力、2回目以降は無音・オフライン即解決とする（`ResolveActive` は無副作用、書き込み失敗時は従来フォールバック継続） | 未設定環境でコマンド実行のたびに `stderr` 通知と `lts` 再解決が走るノイズとオーバーヘッドを解消するため |
+| 2026-12-11 | Go ツールチェーンを `1.27.4` → `1.27.5` へセキュリティ更新（`go.mod`・`Dockerfile`、ブランチ `hotfix/go-1.27.5-security`） | `govulncheck` が検知した Go 1.27.4 標準ライブラリ脆弱性 4 件（`GO-2026-7052`, `GO-2026-7051`, `GO-2026-7049`, `GO-2026-7038`）を解消するため |
