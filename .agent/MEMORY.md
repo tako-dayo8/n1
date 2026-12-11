@@ -23,7 +23,7 @@
 
 ## 技術選定・アーキテクチャ前提
 
-- **実装言語**: Go（ローカル環境: `go 1.27.4`、モジュール: `github.com/tako-dayo8/n1`）
+- **実装言語**: Go（`go.mod`: `go 1.27.5`、モジュール: `github.com/tako-dayo8/n1`）
 - **外部ライブラリ方針**: Cobra・TOML パーサ・SemVer 等、一般的な Go エコシステムを積極的に活用する
 - **ロックファイル (`n1.lock`)**: TOML 形式。物理パス非依存の論理依存グラフを記録（`[root]` スナップショット＋ソート済み `[[packages]]`）
 - **`node_modules` 配置**: `Resolver` / `Store` / `Linker` インターフェースで分離。Phase 1 は `HoistedLinker`（フラット＋衝突時ネスト、ハードリンク＋コピーフォールバック）とし、Phase 2 以降で Strict（pnpm 型）へ変更・選択式対応可能にする
@@ -69,3 +69,4 @@
 | 2026-12-10 | Node.js 管理コマンドを `n1 node <subcommand>`（`n1 node use`, `n1 node list`/`ls`, `n1 node install`/`i`）へ統一し、トップレベル `n1 list`/`ls` をプロジェクトのパッケージ一覧表示（直接依存＋`n1.lock` 解決済みバージョン）に変更。旧 `n1 use` は `stderr` 非推奨警告付きエイリアスとして移行期間中維持し、Phase 2 で完全廃止する方針を確定（ブランチ: `refactor/cli-node-namespace`） | Node ランタイム管理とパッケージ管理のコマンド責務を明確に分離し、Phase 2 の `n1 list -g` / `n1 node uninstall` と自然に整合させるため |
 | 2026-12-10 | Node.js バージョン未設定時の最新 LTS フォールバック仕様を改善（ブランチ `feat/auto-default-lts`、`v0.2.1`）：`EnsureActive` の初回成功時に `~/.n1/default-version` へ自動保存し初回のみ `stderr` に案内（`n1 node use -g <version>` で変更可能）を出力、2回目以降は無音・オフライン即解決とする（`ResolveActive` は無副作用、書き込み失敗時は従来フォールバック継続） | 未設定環境でコマンド実行のたびに `stderr` 通知と `lts` 再解決が走るノイズとオーバーヘッドを解消するため |
 | 2026-12-10 | Phase 2（ブランチ `feat/phase2`）の全機能（`internal/config` 拡張・`internal/selfupdate`・`internal/globalpkg`・`internal/toolchain/uninstall.go`・`internal/cli` 配線＆旧 `n1 use` 完全廃止・独立テスト＆実バイナリ自己置換統合テスト・ドキュメント同期・`n1-test` Docker 再ビルド＆実環境 E2E）を `/swarm` マルチエージェント体制で完了 | `.agent/docs/SPEC_PHASE2.md` の全完了条件および `.agent/RULE.md` 品質ゲートを充足 |
+| 2026-12-11 | Go ツールチェーンを `1.27.4` → `1.27.5` へセキュリティ更新（`go.mod`・`Dockerfile`、ブランチ `hotfix/go-1.27.5-security`、`v0.2.2`） | `govulncheck` が検知した Go 1.27.4 標準ライブラリ脆弱性 4 件（`GO-2026-7052`, `GO-2026-7051`, `GO-2026-7049`, `GO-2026-7038`）を解消するため |
