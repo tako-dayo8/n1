@@ -17,7 +17,8 @@ An all-in-one, `uv` / `uvx`-inspired CLI that unifies Node.js runtime management
 - **Fast Package Management**: Uses npm Abbreviated Metadata with ETag caching, concurrent tarball downloads, and hardlinking from a global content store (`~/.n1/cache/store`).
 - **Deterministic TOML Lockfile (`n1.lock`)**: Stores a layout-independent logical dependency graph in human-readable, diff-friendly TOML (with `--frozen-lockfile` support).
 - **Task Runner & Ephemeral Execution (`n1 run` / `n1x`)**: Run `package.json` scripts with `n1 run`, or execute package binaries on demand via the standalone `n1x` command (and `n1 x`) backed by an isolated cache.
-- **Built-In Integrity & Safety**: Enforces SHA-256 verification for Node.js archives, SRI (`sha512` / `sha1`) verification for npm tarballs, Zip Slip protection, and atomic same-filesystem extraction.
+- **Isolated Global Packages (`-g`) & Self-Upgrade (`n1 upgrade`)**: Install global CLI tools into per-package isolated environments (`~/.n1/global/packages/`) with `uv tool`-style isolation and reserved-shim protection, and update `n1` itself in place with SHA-256 verification.
+- **Built-In Integrity & Safety**: Enforces SHA-256 verification for `n1` and Node.js archives, SRI (`sha512` / `sha1`) verification for npm tarballs, Zip Slip protection, and atomic same-filesystem extraction.
 
 ---
 
@@ -124,11 +125,12 @@ n1x typescript@5.7.2 --version
 
 ## Command Reference
 
-### Setup & Project Initialization
+### Setup, Upgrade & Project Initialization
 
 | Command | Description |
 | :--- | :--- |
 | `n1 setup [--no-modify-path]` | Initialize `~/.n1`, install `node` / `n1x` shims, and configure `PATH` |
+| `n1 upgrade [version] [--check]` | Self-upgrade `n1` to the latest or a specified release with SHA-256 verification and shim sync (`--check` only checks for updates) |
 | `n1 init [project-name] [-y]` | Generate a minimal `package.json` (creates `project-name` directory if provided) |
 
 ### Node.js Runtime Management
@@ -138,18 +140,19 @@ n1x typescript@5.7.2 --version
 | `n1 node use <version>` | Install (if needed) and pin the resolved Node.js version in `.node-version` |
 | `n1 node use -g <version>` (`--global`) | Install (if needed) and set the global default version (`~/.n1/default-version`) |
 | `n1 node install <version...>` (`n1 node i`) | Download and install one or more Node.js versions without switching (e.g. `n1 node install 22 24 lts`) |
+| `n1 node uninstall <version...> [-f\|--force]` (`n1 node rm`, `n1 node remove`) | Uninstall one or more locally installed Node.js versions (protects the active and global default versions unless `-f`/`--force` is specified) |
 | `n1 node list` (`n1 node ls`) `[--installed] [--lts] [--all]` | List locally `Installed:` and remote `Available:` Node.js versions |
-
-> **Deprecation note**: Top-level `n1 use` is deprecated and kept as a transitional alias to `n1 node use` (scheduled for removal in Phase 2).
 
 ### Package Management
 
 | Command | Description |
 | :--- | :--- |
-| `n1 add <pkg...> [-D\|--save-dev]` | Resolve packages and update `package.json`, `n1.lock`, and `node_modules` |
+| `n1 add <pkg...> [-D\|--save-dev] [-g\|--global]` | Resolve packages and update `package.json`, `n1.lock`, and `node_modules` (with `-g`/`--global`, installs each package into an isolated `uv tool`-style environment under `~/.n1/global/packages/` and exposes its `bin` commands in `~/.n1/bin/`; cannot be combined with `-D`) |
 | `n1 install` (`n1 i`) `[--frozen-lockfile]` | Materialize `node_modules` from `n1.lock` / `package.json` (`--frozen-lockfile` fails on missing or mismatched lockfile) |
-| `n1 remove <pkg...>` (`n1 rm`) | Remove packages and prune orphaned transitive dependencies from `package.json`, `n1.lock`, and `node_modules` |
-| `n1 list` (`n1 ls`) | List project direct dependencies (`dependencies` / `devDependencies`) and their resolved versions from `n1.lock` |
+| `n1 remove <pkg...> [-g\|--global]` (`n1 rm`) | Remove packages and prune orphaned transitive dependencies from `package.json`, `n1.lock`, and `node_modules` (with `-g`/`--global`, removes globally installed packages and their exposed bin entries) |
+| `n1 list [-g\|--global]` (`n1 ls`) | List project direct dependencies (`dependencies` / `devDependencies`) and their resolved versions from `n1.lock` (with `-g`/`--global`, lists globally installed packages and their exposed bins without requiring a project) |
+
+> **Global package isolation**: Packages installed with `-g` are isolated per package under `~/.n1/global/packages/` so dependencies never conflict, and only the package's own `bin` commands are exposed in `~/.n1/bin/` (reserved names `n1`, `n1x`, and `node` cannot be overwritten).
 
 ### Execution & Shims
 
@@ -227,7 +230,12 @@ tsserver = "bin/tsserver"
 ├── bin/                            # Directory added to PATH
 │   ├── n1                          # Main binary
 │   ├── n1x  -> n1                  # Ephemeral package runner
-│   └── node -> n1                  # Transparent Node.js shim
+│   ├── node -> n1                  # Transparent Node.js shim
+│   └── <cmd>                       # Exposed global package commands (Windows: <cmd>.cmd)
+├── global/
+│   ├── packages.toml               # Installed global packages manifest (TOML)
+│   └── packages/
+│       └── <encoded-pkg>/          # Per-package isolated environment (n1.lock + node_modules)
 ├── toolchains/                     # Extracted Node.js toolchains
 ├── cache/
 │   ├── node-index.json             # Cached Node.js release index
@@ -244,19 +252,20 @@ tsserver = "bin/tsserver"
 | `N1_HOME` | `~/.n1` (Windows: `%USERPROFILE%\.n1`) | Root directory for binaries, global data, toolchains, and caches |
 | `N1_NODE_MIRROR` | `https://nodejs.org/dist` | Base URL for Node.js distribution downloads |
 | `N1_REGISTRY` | `https://registry.npmjs.org` | Base URL for the npm registry |
+| `N1_RELEASE_BASE_URL` | `https://github.com/tako-dayo8/n1/releases` | Base URL for `n1 upgrade` release downloads (useful for mirrors or testing) |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` | Go standard (`http.ProxyFromEnvironment`) | HTTP/HTTPS proxy configuration |
 
 For installer-specific environment variables (`N1_VERSION`, `N1_NO_MODIFY_PATH`), see [Installer Options](#installer-options).
 
 ---
 
-## Current Limitations (Phase 1 MVP) & Roadmap
+## Current Limitations & Roadmap
 
-To keep Phase 1 focused and reliable, the following are intentionally out of scope for MVP (many are planned for Phase 2+):
+To keep `n1` focused and reliable, the following are currently out of scope (many are planned for future releases):
 
-- **Strict (`pnpm`-style) `node_modules` layout**: Phase 1 uses `HoistedLinker` (flat layout with nested conflict resolution). The `Linker` interface is already decoupled to support selectable layouts in Phase 2+.
+- **Strict (`pnpm`-style) `node_modules` layout**: Currently uses `HoistedLinker` (flat layout with nested conflict resolution). The `Linker` interface is already decoupled to support selectable layouts in future releases.
 - **Monorepo / Workspaces**: `package.json` `workspaces` is not yet supported.
-- **`optionalDependencies` & `peerDependencies`**: Automatic resolution (including OS/CPU filtering) is planned for Phase 2.
+- **`optionalDependencies` & `peerDependencies`**: Automatic resolution (including OS/CPU filtering) is planned for a future release.
 - **Lifecycle script auto-execution**: `preinstall` / `install` / `postinstall` / `prepare` and `pre<script>` / `post<script>` hooks in `n1 run` are not executed automatically.
 - **Private registry authentication**: `.npmrc` parsing and auth tokens are not yet supported.
 - **Foreign lockfile migration**: Importing/exporting `package-lock.json`, `pnpm-lock.yaml`, or `yarn.lock` is not supported.

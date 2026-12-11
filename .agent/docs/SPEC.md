@@ -126,7 +126,7 @@
 | `n1 node list` (`n1 node ls`) `[--installed] [--lts] [--all]` | セクション分割表示（`Installed:` / `Available (latest per major):`）。`Installed:` にローカル導入済み一覧とアクティブ表示（`* v<ver> (active: <source>)`）および LTS 名を表示し、`Available:` に未導入のダウンロード可能版（デフォルトは v18 以降の各メジャー最新**安定版**、プレリリース除外・重複除外）を表示する。`--installed` でローカルのみ、`--lts` で LTS のみ、`--all` でプレリリースや過去の全パッチ版まで表示。オフライン時はローカル分を表示しつつオフライン注記を出す。 |
 | `n1 setup [--no-modify-path]` | `~/.n1` の必要ディレクトリを作成し、`~/.n1/bin/` にシム（`node`, `n1x`、Step 3）を配置する。ユーザーのシェル（`bash` / `zsh` / `fish` / POSIX `.profile`、Windows はユーザー環境変数 `Path`）へ `~/.n1/bin` の PATH 設定を冪等に自動追記する（`--no-modify-path` 指定時は手動案内のみ表示）。 |
 
-> **移行互換性（非推奨エイリアス）**: 旧トップレベルコマンド `n1 use <version> [-g|--global]` は `n1 node use` への非推奨エイリアスとして維持し、実行時に `stderr` へ非推奨警告を出力して委譲する（Phase 2 で完全廃止予定）。
+> **移行互換性（非推奨エイリアス・Phase 2 で廃止済み）**: Phase 1 では旧トップレベルコマンド `n1 use <version> [-g|--global]` を `n1 node use` への非推奨エイリアスとして維持し、実行時に `stderr` へ非推奨警告を出力して委譲していた（Phase 2 で完全廃止済み。詳細は [SPEC_PHASE2.md](./SPEC_PHASE2.md) を参照）。
 
 ---
 
@@ -316,7 +316,7 @@ tsserver = "bin/tsserver"
   - `${N1_NODE_MIRROR}/index.json` 取得・キャッシュ、`SHASUMS256.txt` 検証、`.tar.gz` / `.zip` の Zip Slip 防御付きアトミック展開
   - バージョン解決（厳密・部分指定・`lts`/`latest`・SemVer レンジ）
   - 優先順位付き自動検出（`.node-version` → `.nvmrc` → `package.json engines.node` → `~/.n1/default-version` → 最新 LTS）
-  - `n1 node use <ver>`（`-g` 対応）および `n1 node list`（移行用の非推奨エイリアス `n1 use` を含む）
+  - `n1 node use <ver>`（`-g` 対応）および `n1 node list`（Phase 1 移行用の非推奨エイリアス `n1 use` を含む。Phase 2 で廃止済み）
 - **完了条件 (DoD)**:
   - ローカル HTTP モックサーバー（`N1_NODE_MIRROR`）を用いたテストで、ダウンロード・SHA256 検証失敗時の拒否・アトミック展開・優先順位検出・`use`/`list` が全件パスする。
 

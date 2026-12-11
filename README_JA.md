@@ -17,7 +17,8 @@ Node.js のランタイム管理（nvm / fnm）とパッケージ管理（npm / 
 - **高速パッケージ管理**: npm Abbreviated Metadata + ETag キャッシュ、並列ダウンロード、グローバルストア（`~/.n1/cache/store`）からのハードリンク配置により高速に `node_modules` を構築します。
 - **決定論的な TOML ロックファイル (`n1.lock`)**: 人間が読みやすく Git 差分が安定する TOML 形式で論理依存グラフを記録します（`--frozen-lockfile` 対応）。
 - **タスクランナー & 独立即実行 (`n1 run` / `n1x`)**: `package.json` の `scripts` 実行に加え、`uvx` 風の独立コマンド `n1x`（`n1 x`）でパッケージ CLI を即実行できます。
-- **安全性重視の配布物検証**: Node.js アーカイブの SHA-256 検証、npm tarball の SRI（SHA-512 / SHA-1）検証、Zip Slip 防御、同一ファイルシステム上でのアトミック展開を徹底しています。
+- **隔離グローバルパッケージ (`-g`) & 自己アップデート (`n1 upgrade`)**: `uv tool` 方式のパッケージ単位隔離（`~/.n1/global/packages/`）と予約シム保護でグローバル CLI ツールを安全に導入でき、`n1` 本体も SHA-256 検証付きでインプレース更新できます。
+- **安全性重視の配布物検証**: `n1` 本体・Node.js アーカイブの SHA-256 検証、npm tarball の SRI（SHA-512 / SHA-1）検証、Zip Slip 防御、同一ファイルシステム上でのアトミック展開を徹底しています。
 
 ---
 
@@ -124,11 +125,12 @@ n1x typescript@5.7.2 --version
 
 ## コマンドリファレンス
 
-### 初期設定・プロジェクト作成
+### 初期設定・アップデート・プロジェクト作成
 
 | コマンド | 説明 |
 | :--- | :--- |
 | `n1 setup [--no-modify-path]` | `~/.n1` 初期化、`node`/`n1x` シム生成、シェル PATH 設定 |
+| `n1 upgrade [version] [--check]` | `n1` 本体を最新または指定バージョンへ自己アップデート（SHA-256 検証とシム再同期を実施。`--check` は更新確認のみ） |
 | `n1 init [project-name] [-y]` | 最小限の `package.json` を生成（`project-name` 指定時はディレクトリを自動作成） |
 
 ### Node.js ランタイム管理
@@ -138,18 +140,19 @@ n1x typescript@5.7.2 --version
 | `n1 node use <version>` | 指定バージョンを取得・展開し、カレントディレクトリの `.node-version` にピン留め |
 | `n1 node use -g <version>` (`--global`) | 指定バージョンを取得・展開し、グローバルデフォルト（`~/.n1/default-version`）を更新 |
 | `n1 node install <version...>` (`n1 node i`) | 1つ以上の Node.js バージョンを切り替えずに事前ダウンロード・展開（例: `n1 node install 22 24 lts`） |
+| `n1 node uninstall <version...> [-f\|--force]` (`n1 node rm`, `n1 node remove`) | ローカル導入済みの Node.js バージョンを 1 つ以上削除（アクティブ／グローバルデフォルトは保護され、`-f`/`--force` 指定時のみ削除可能） |
 | `n1 node list` (`n1 node ls`) `[--installed] [--lts] [--all]` | 導入済み（`Installed:`）と取得可能（`Available:`）な Node.js バージョン一覧を表示 |
-
-> **非推奨について**: トップレベルの `n1 use` は非推奨となり、移行期間中は `n1 node use` へのエイリアスとして動作します（Phase 2 で完全廃止予定）。
 
 ### パッケージ管理
 
 | コマンド | 説明 |
 | :--- | :--- |
-| `n1 add <pkg...> [-D\|--save-dev]` | パッケージを解決し `package.json`・`n1.lock`・`node_modules` を更新 |
+| `n1 add <pkg...> [-D\|--save-dev] [-g\|--global]` | パッケージを解決し `package.json`・`n1.lock`・`node_modules` を更新（`-g`/`--global` 指定時は `uv tool` 方式で `~/.n1/global/packages/` 配下にパッケージ単位で隔離導入し、公開 `bin` コマンドを `~/.n1/bin/` に配置。`-D` との併用不可） |
 | `n1 install` (`n1 i`) `[--frozen-lockfile]` | `n1.lock` / `package.json` から `node_modules` を構築（`--frozen-lockfile` はロック不一致・欠損時に失敗） |
-| `n1 remove <pkg...>` (`n1 rm`) | 指定パッケージと孤立した間接依存を `package.json`・`n1.lock`・`node_modules` から削除 |
-| `n1 list` (`n1 ls`) | プロジェクトの直接依存（`dependencies` / `devDependencies`）と `n1.lock` の解決済みバージョン一覧を表示 |
+| `n1 remove <pkg...> [-g\|--global]` (`n1 rm`) | 指定パッケージと孤立した間接依存を `package.json`・`n1.lock`・`node_modules` から削除（`-g`/`--global` 指定時はグローバル導入済みパッケージと公開コマンドを削除） |
+| `n1 list [-g\|--global]` (`n1 ls`) | プロジェクトの直接依存（`dependencies` / `devDependencies`）と `n1.lock` の解決済みバージョン一覧を表示（`-g`/`--global` 指定時はプロジェクト外でもグローバル導入済みパッケージと公開コマンド一覧を表示） |
+
+> **グローバルパッケージの隔離**: `-g` で導入したパッケージは `~/.n1/global/packages/` 配下にパッケージ単位で隔離されるため依存衝突が起きず、対象パッケージ自身の `bin` コマンドのみ `~/.n1/bin/` に公開されます（予約名 `n1`・`n1x`・`node` は上書き不可）。
 
 ### スクリプト実行・シム
 
@@ -227,7 +230,12 @@ tsserver = "bin/tsserver"
 ├── bin/                            # PATH に追加するディレクトリ
 │   ├── n1                          # 本体バイナリ
 │   ├── n1x  -> n1                  # 独立実行コマンド
-│   └── node -> n1                  # 透過シム
+│   ├── node -> n1                  # 透過シム
+│   └── <cmd>                       # グローバルパッケージの公開コマンド（Windows: <cmd>.cmd）
+├── global/
+│   ├── packages.toml               # 導入済みグローバルパッケージのマニフェスト（TOML）
+│   └── packages/
+│       └── <encoded-pkg>/          # パッケージ単位の隔離環境（n1.lock + node_modules）
 ├── toolchains/                     # 展開済み Node.js ツールチェーン
 ├── cache/
 │   ├── node-index.json             # Node.js リリース一覧キャッシュ
@@ -244,19 +252,20 @@ tsserver = "bin/tsserver"
 | `N1_HOME` | `~/.n1`（Windows: `%USERPROFILE%\.n1`） | バイナリ・グローバルデータ・キャッシュのルートディレクトリ |
 | `N1_NODE_MIRROR` | `https://nodejs.org/dist` | Node.js 配布元ミラー URL |
 | `N1_REGISTRY` | `https://registry.npmjs.org` | npm レジストリ URL |
+| `N1_RELEASE_BASE_URL` | `https://github.com/tako-dayo8/n1/releases` | `n1 upgrade` の配布元ベース URL（ミラー切替・テスト用） |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` | Go 標準 (`http.ProxyFromEnvironment`) | プロキシ設定 |
 
 インストーラ専用の環境変数（`N1_VERSION`、`N1_NO_MODIFY_PATH`）については「[インストーラのオプション](#インストーラのオプション)」を参照してください。
 
 ---
 
-## 現在の制限事項（Phase 1 MVP）とロードマップ
+## 現在の制限事項とロードマップ
 
-Phase 1 (MVP) ではコア体験をシンプルかつ堅牢に保つため、以下は意図的に対象外としています（多くは Phase 2 以降で対応予定）：
+コア体験をシンプルかつ堅牢に保つため、以下は現時点では対象外としています（多くは今後のリリースで対応予定）：
 
-- **Strict (`pnpm` 型) `node_modules` レイアウト**: 現在は `HoistedLinker`（フラット配置＋衝突時ネスト）を採用。`Linker` インターフェースで分離済みのため、Phase 2 以降で選択式対応予定。
+- **Strict (`pnpm` 型) `node_modules` レイアウト**: 現在は `HoistedLinker`（フラット配置＋衝突時ネスト）を採用。`Linker` インターフェースで分離済みのため、今後のリリースで選択式対応予定。
 - **Monorepo / Workspaces**: `package.json` の `workspaces` は未対応。
-- **`optionalDependencies` / `peerDependencies`**: OS/CPU フィルタを含む自動解決は Phase 2 で対応予定。
+- **`optionalDependencies` / `peerDependencies`**: OS/CPU フィルタを含む自動解決は今後のリリースで対応予定。
 - **ライフサイクルスクリプト自動実行**: `preinstall` / `install` / `postinstall` / `prepare` および `n1 run` の `pre<script>` / `post<script>` フックは自動実行しません。
 - **プライベートレジストリ認証**: `.npmrc` パースおよび認証トークンは未対応。
 - **他ツールロックファイル互換**: `package-lock.json` / `pnpm-lock.yaml` / `yarn.lock` の読み書きは未対応。

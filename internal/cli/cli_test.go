@@ -134,7 +134,7 @@ func assertShimsInstalled(t *testing.T, binDir, expectedTarget string) {
 func TestRootHelp(t *testing.T) {
 	expectedSubcommands := []string{
 		"setup",
-		"use",
+		"upgrade",
 		"list",
 		"node",
 		"init",
@@ -155,6 +155,9 @@ func TestRootHelp(t *testing.T) {
 			t.Errorf("expected subcommand %q to be registered on root command", name)
 		}
 	}
+	if registered["use"] {
+		t.Errorf("expected deprecated top-level subcommand \"use\" NOT to be registered on root command")
+	}
 
 	stdout, stderr, err := executeCmd(cli.Options{}, "--help")
 	if err != nil {
@@ -167,6 +170,12 @@ func TestRootHelp(t *testing.T) {
 	for _, name := range expectedSubcommands {
 		if !strings.Contains(stdout, name) {
 			t.Errorf("expected --help output to list subcommand %q; output:\n%s", name, stdout)
+		}
+	}
+	for _, line := range strings.Split(stdout, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && fields[0] == "use" {
+			t.Errorf("expected --help output NOT to list top-level subcommand \"use\"; line: %q", line)
 		}
 	}
 }
@@ -1142,47 +1151,43 @@ func TestUseCommand(t *testing.T) {
 		}
 	})
 
-	t.Run("deprecated top-level n1 use delegates to n1 node use with stderr warning", func(t *testing.T) {
+	t.Run("removed top-level n1 use fails with unknown command error", func(t *testing.T) {
 		mirror := newCLIMockMirror(t)
 		n1Home := filepath.Join(t.TempDir(), "n1-home")
 		workDir := t.TempDir()
 		isolateToolchainEnv(t, n1Home, mirror.server.URL)
 
-		stdout, stderr, err := executeCmd(cli.Options{WorkDir: workDir}, "use", "22")
-		if err != nil {
-			t.Fatalf("deprecated n1 use 22 failed: %v (stderr: %q)", err, stderr)
+		_, _, err := executeCmd(cli.Options{WorkDir: workDir}, "use", "22")
+		if err == nil {
+			t.Fatal("expected top-level n1 use 22 to fail, got nil")
 		}
-		if !strings.Contains(stderr, `Warning: "n1 use" is deprecated`) || !strings.Contains(stderr, `"n1 node use"`) {
-			t.Errorf("expected deprecation warning on stderr, got %q", stderr)
+		if !strings.Contains(err.Error(), `unknown command "use"`) {
+			t.Errorf("error = %q, want substring %q", err.Error(), `unknown command "use"`)
 		}
-		if !strings.Contains(stdout, "v22.11.0") {
-			t.Errorf("expected stdout to mention v22.11.0; got:\n%s", stdout)
-		}
-		raw, err := os.ReadFile(filepath.Join(workDir, ".node-version"))
-		if err != nil {
-			t.Fatalf("read .node-version: %v", err)
-		}
-		if string(raw) != "22.11.0\n" {
-			t.Errorf(".node-version = %q, want %q", string(raw), "22.11.0\n")
+		if _, statErr := os.Stat(filepath.Join(workDir, ".node-version")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected .node-version not to be created by removed n1 use, stat err: %v", statErr)
 		}
 
-		// Global flag also works via deprecated alias.
-		stdoutG, stderrG, err := executeCmd(cli.Options{WorkDir: workDir}, "use", "-g", "22")
-		if err != nil {
-			t.Fatalf("deprecated n1 use -g 22 failed: %v (stderr: %q)", err, stderrG)
+		_, _, errG := executeCmd(cli.Options{WorkDir: workDir}, "use", "-g", "22")
+		if errG == nil {
+			t.Fatal("expected top-level n1 use -g 22 to fail, got nil")
 		}
-		if !strings.Contains(stderrG, `Warning: "n1 use" is deprecated`) {
-			t.Errorf("expected deprecation warning on stderr for n1 use -g, got %q", stderrG)
+		if !strings.Contains(errG.Error(), `unknown command "use"`) {
+			t.Errorf("error = %q, want substring %q", errG.Error(), `unknown command "use"`)
 		}
-		if !strings.Contains(stdoutG, "v22.11.0") {
-			t.Errorf("expected stdout to mention v22.11.0; got:\n%s", stdoutG)
+		if _, statErr := os.Stat(filepath.Join(n1Home, "default-version")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected default-version not to be created by removed n1 use -g, stat err: %v", statErr)
 		}
-		rawDef, err := os.ReadFile(filepath.Join(n1Home, "default-version"))
-		if err != nil {
-			t.Fatalf("read default-version: %v", err)
+
+		helpOut, helpErr, errHelp := executeCmd(cli.Options{WorkDir: workDir}, "--help")
+		if errHelp != nil {
+			t.Fatalf("n1 --help failed: %v (stderr: %q)", errHelp, helpErr)
 		}
-		if string(rawDef) != "22.11.0\n" {
-			t.Errorf("default-version = %q, want %q", string(rawDef), "22.11.0\n")
+		for _, line := range strings.Split(helpOut, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) > 0 && fields[0] == "use" {
+				t.Errorf("expected n1 --help NOT to list top-level command \"use\"; line: %q", line)
+			}
 		}
 	})
 
@@ -1198,9 +1203,9 @@ func TestUseCommand(t *testing.T) {
 			wantErrContains string
 		}{
 			{name: "no args", args: []string{"node", "use"}, wantErrContains: "missing Node.js version"},
-			{name: "deprecated no args", args: []string{"use"}, wantErrContains: "missing Node.js version"},
+			{name: "removed top-level use no args", args: []string{"use"}, wantErrContains: `unknown command "use"`},
 			{name: "too many args", args: []string{"node", "use", "20", "22"}, wantErrContains: "expected a single Node.js version"},
-			{name: "deprecated too many args", args: []string{"use", "20", "22"}, wantErrContains: "expected a single Node.js version"},
+			{name: "removed top-level use too many args", args: []string{"use", "20", "22"}, wantErrContains: `unknown command "use"`},
 			{name: "empty arg", args: []string{"node", "use", ""}, wantErrContains: "version cannot be empty"},
 			{name: "whitespace arg", args: []string{"node", "use", "   "}, wantErrContains: "version cannot be empty"},
 			{name: "unknown exact version", args: []string{"node", "use", "99.99.99"}},
@@ -1825,9 +1830,15 @@ func TestBinaryE2E(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("exit code = %d, want 0 (stderr: %q)", code, stderr)
 		}
-		for _, sub := range []string{"setup", "use", "list", "node", "init", "add", "install", "remove", "run", "x"} {
+		for _, sub := range []string{"setup", "upgrade", "list", "node", "init", "add", "install", "remove", "run", "x"} {
 			if !strings.Contains(stdout, sub) {
 				t.Errorf("expected --help output to contain %q; got:\n%s", sub, stdout)
+			}
+		}
+		for _, line := range strings.Split(stdout, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) > 0 && fields[0] == "use" {
+				t.Errorf("expected --help output NOT to list removed top-level command \"use\"; line: %q", line)
 			}
 		}
 	})
@@ -3736,17 +3747,17 @@ func TestFullMVPBinaryE2E(t *testing.T) {
 	appDir := filepath.Join(workspaceDir, "my-app")
 	assertDirExists(t, appDir)
 
-	// 3. `n1 use 22.11.0` -> installs Node.js v22.11.0 and writes .node-version.
+	// 3. `n1 node use 22.11.0` -> installs Node.js v22.11.0 and writes .node-version.
 	useOut, useErr, useCode := runBinaryWithEndpoints(
 		t, binPath, appDir, n1Home, isoHome, bashShell, mirror.server.URL, reg.server.URL,
-		"use", "22.11.0",
+		"node", "use", "22.11.0",
 	)
 	if useCode != 0 {
-		t.Fatalf("n1 use 22.11.0 exit code = %d, want 0 (stderr: %q)", useCode, useErr)
+		t.Fatalf("n1 node use 22.11.0 exit code = %d, want 0 (stderr: %q)", useCode, useErr)
 	}
 	assertDownloadProgressStderr(t, useErr, "22.11.0")
 	if !strings.Contains(useOut, "v22.11.0") {
-		t.Errorf("expected n1 use stdout to mention v22.11.0; got:\n%s", useOut)
+		t.Errorf("expected n1 node use stdout to mention v22.11.0; got:\n%s", useOut)
 	}
 	rawNV, err := os.ReadFile(filepath.Join(appDir, ".node-version"))
 	if err != nil {

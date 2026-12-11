@@ -6,19 +6,40 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/tako-dayo8/n1/internal/config"
+	"github.com/tako-dayo8/n1/internal/globalpkg"
 	"github.com/tako-dayo8/n1/internal/lockfile"
 	"github.com/tako-dayo8/n1/internal/project"
 )
 
 func newListCmd(opts Options) *cobra.Command {
-	return &cobra.Command{
+	var global bool
+
+	cmd := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"ls"},
-		Short:   "List project packages and resolved versions",
+		Short:   "List project or global packages",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			out := cmd.OutOrStdout()
+
+			if global {
+				cfg, err := config.Load()
+				if err != nil {
+					return fmt.Errorf("load config: %w", err)
+				}
+
+				entries, err := globalpkg.NewManager(cfg).List()
+				if err != nil {
+					return err
+				}
+
+				return writeGlobalPackageList(out, entries)
+			}
+
 			projectRoot, err := project.FindRoot(opts.WorkDir)
 			if err != nil {
 				return err
@@ -39,7 +60,6 @@ func newListCmd(opts Options) *cobra.Command {
 				resolved = lf.Root.Resolved
 			}
 
-			out := cmd.OutOrStdout()
 			if len(pkg.Dependencies) == 0 && len(pkg.DevDependencies) == 0 {
 				_, err := fmt.Fprint(out, "Dependencies:\n  (none)\n")
 				return err
@@ -67,6 +87,43 @@ func newListCmd(opts Options) *cobra.Command {
 			return nil
 		},
 	}
+
+	cmd.Flags().BoolVarP(&global, "global", "g", false, "List globally installed packages")
+	return cmd
+}
+
+func writeGlobalPackageList(out io.Writer, entries []globalpkg.InstalledEntry) error {
+	if _, err := fmt.Fprintln(out, "Global packages:"); err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		_, err := fmt.Fprintln(out, "  (none)")
+		return err
+	}
+
+	labels := make([]string, len(entries))
+	maxLabelLen := 0
+	for i, entry := range entries {
+		labels[i] = fmt.Sprintf("%s@%s", entry.Name, entry.Version)
+		if len(entry.Bins) > 0 && len(labels[i]) > maxLabelLen {
+			maxLabelLen = len(labels[i])
+		}
+	}
+
+	for i, entry := range entries {
+		if len(entry.Bins) > 0 {
+			pad := strings.Repeat(" ", maxLabelLen-len(labels[i])+3)
+			if _, err := fmt.Fprintf(out, "  %s%s(bins: %s)\n", labels[i], pad, strings.Join(entry.Bins, ", ")); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := fmt.Fprintf(out, "  %s\n", labels[i]); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func writeDependencySection(out io.Writer, title string, deps, resolved map[string]string) error {
