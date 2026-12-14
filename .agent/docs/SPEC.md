@@ -157,7 +157,7 @@
 - 循環依存（A → B → A）で無限ループしないよう、解決済みノードの訪問管理を行う。
 - **MVP 互換ライン（確定）**:
   - `bin` フィールドの展開・実行可能リンク生成は **MVP 必須**。
-  - `optionalDependencies`（`os`/`cpu`/`libc` フィルタ含む）および `peerDependencies` の自動解決は **Phase 2（MVP スコープ外）**。
+  - `optionalDependencies`（`os`/`cpu`/`libc` フィルタ含む）の解決は **Phase 2 追加仕様として対応**（[SPEC_PHASE2.md §6](./SPEC_PHASE2.md)。MVP では未対応で `tsx` / `esbuild` 等が動作しなかったため）。`peerDependencies` の自動解決は引き続き **Phase 3 以降（MVP スコープ外）**。
 
 #### `node_modules` 配置（Linker）と `.bin` 生成
 
@@ -264,7 +264,7 @@ tsserver = "bin/tsserver"
 
 1. **Monorepo / Workspaces 対応**（`package.json` の `workspaces` フィールド）
 2. **ライフサイクルスクリプトの自動実行**（`preinstall`, `install`, `postinstall`, `prepare` 等）および `n1 run` の `pre<script>` / `post<script>` 自動フック
-3. **`optionalDependencies`（`os`/`cpu`/`libc` フィルタ含む）および `peerDependencies` の自動解決**（Phase 2 で対応）
+3. **`optionalDependencies`（`os`/`cpu`/`libc` フィルタ含む）および `peerDependencies` の自動解決**（`optionalDependencies` は Phase 2 追加仕様 [SPEC_PHASE2.md §6](./SPEC_PHASE2.md) で対応、`peerDependencies` は Phase 3 以降）
 4. **他ツールロックファイル互換**（`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock` の読み込み・書き出し）
 5. **プライベートレジストリ認証**（`.npmrc` パース、認証トークン処理）
 6. **`npx` / `npm` / `corepack` の透過シム**（透過シムは `node` のみ、即実行は `n1x`）

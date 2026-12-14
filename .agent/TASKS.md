@@ -13,12 +13,17 @@
   - 再開ポイント: <中断時に次に行うべき具体的な1手>
 -->
 
-- （現在なし）
+- [ ] **Phase 2 追加仕様: `optionalDependencies`（`os`/`cpu`/`libc` フィルタ）**（フェーズ: 設計確定・マージ前 E2E テスト方式すり合わせ中 / ブランチ: `feat/phase2`）
+  - [x] 事前調査（実 npm レジストリで `esbuild` / `@esbuild/linux-x64` / `@rollup/rollup-linux-x64-{gnu,musl}` のメタデータ検証、`n1` の `store` が実行ビットを保持することを確認）
+  - [x] `.agent/docs/SPEC_PHASE2.md` §6・Wave 5 策定、D1〜D6 すべて推奨案で確定（PR CI モック維持、リリース順は実装後に決定）＆仕様書コミット・プッシュ
+  - [ ] マージ前実レジストリ E2E テスト方式の詳細すり合わせ
+  - [ ] Wave 5 実装（`platform` → `registry`/`project` → `resolver`/`lockfile` → `pkgmgr`/`runner`/`globalpkg`/`cli` 統合 → 独立テスト → Docker & マージ前 E2E 検証）
+  - 再開ポイント: マージ前 E2E テスト方式の合意後、`/swarm` で Wave 5a（`platform`・`registry`+`project`・`resolver`+`lockfile` 並列）から着手する
 
 ## 未着手 (Todo)
 
 - [ ] **CI/CD Phase 2（将来拡張候補）**: GHCR Docker イメージ公開、Docker 実環境 E2E ワークフロー（`e2e.yml`）、Homebrew Tap / Scoop / Winget 配布
-- [ ] **本体 Phase 2（将来拡張候補）**: `optionalDependencies` OS/CPU フィルタ、`StrictLinker` (pnpm 型)、Workspaces、`.npmrc` 認証、ライフサイクルスクリプト明示実行など
+- [ ] **本体 Phase 3（将来拡張候補）**: `StrictLinker` (pnpm 型)、Workspaces、`.npmrc` 認証、`peerDependencies` 自動解決、ライフサイクルスクリプト明示実行など（`optionalDependencies` の `os`/`cpu`/`libc` フィルタは Phase 2 追加仕様として `SPEC_PHASE2.md` §6 で設計済み）
 
 ## 完了 (Done)
 
