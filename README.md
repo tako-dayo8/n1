@@ -15,6 +15,7 @@ An all-in-one, `uv` / `uvx`-inspired CLI that unifies Node.js runtime management
 - **Single Static Binary, Zero Node.js Prerequisite**: Written in Go and works out of the box without a pre-installed Node.js runtime (supports `amd64` / `arm64` on Linux, WSL2, macOS, and Windows).
 - **Transparent `node` Shim & Auto-Switching**: Walks up from the current directory checking `.node-version`, `.nvmrc`, and `package.json` (`engines.node`) to resolve and auto-install the matching Node.js toolchain. On Unix, uses `syscall.Exec` for zero-overhead process replacement.
 - **Fast Package Management**: Uses npm Abbreviated Metadata with ETag caching, concurrent tarball downloads, and hardlinking from a global content store (`~/.n1/cache/store`).
+- **Platform-Aware `optionalDependencies`**: Resolves `optionalDependencies` with `os` / `cpu` / `libc` filtering so native-binary tools (`esbuild`, `tsx`, `vite`, `rollup`, `@biomejs/biome`, etc.) work out of the box across operating systems while sharing a single cross-platform `n1.lock`.
 - **Deterministic TOML Lockfile (`n1.lock`)**: Stores a layout-independent logical dependency graph in human-readable, diff-friendly TOML (with `--frozen-lockfile` support).
 - **Task Runner & Ephemeral Execution (`n1 run` / `n1x`)**: Run `package.json` scripts with `n1 run`, or execute package binaries on demand via the standalone `n1x` command (and `n1 x`) backed by an isolated cache.
 - **Isolated Global Packages (`-g`) & Self-Upgrade (`n1 upgrade`)**: Install global CLI tools into per-package isolated environments (`~/.n1/global/packages/`) with `uv tool`-style isolation and reserved-shim protection, and update `n1` itself in place with SHA-256 verification.
@@ -150,7 +151,7 @@ n1x typescript@5.7.2 --version
 | `n1 add <pkg...> [-D\|--save-dev] [-g\|--global]` | Resolve packages and update `package.json`, `n1.lock`, and `node_modules` (with `-g`/`--global`, installs each package into an isolated `uv tool`-style environment under `~/.n1/global/packages/` and exposes its `bin` commands in `~/.n1/bin/`; cannot be combined with `-D`) |
 | `n1 install` (`n1 i`) `[--frozen-lockfile]` | Materialize `node_modules` from `n1.lock` / `package.json` (`--frozen-lockfile` fails on missing or mismatched lockfile) |
 | `n1 remove <pkg...> [-g\|--global]` (`n1 rm`) | Remove packages and prune orphaned transitive dependencies from `package.json`, `n1.lock`, and `node_modules` (with `-g`/`--global`, removes globally installed packages and their exposed bin entries) |
-| `n1 list [-g\|--global]` (`n1 ls`) | List project direct dependencies (`dependencies` / `devDependencies`) and their resolved versions from `n1.lock` (with `-g`/`--global`, lists globally installed packages and their exposed bins without requiring a project) |
+| `n1 list [-g\|--global]` (`n1 ls`) | List project direct dependencies (`dependencies` / `devDependencies` / `optionalDependencies`) and their resolved versions from `n1.lock` (with `-g`/`--global`, lists globally installed packages and their exposed bins without requiring a project) |
 
 > **Global package isolation**: Packages installed with `-g` are isolated per package under `~/.n1/global/packages/` so dependencies never conflict, and only the package's own `bin` commands are exposed in `~/.n1/bin/` (reserved names `n1`, `n1x`, and `node` cannot be overwritten).
 
@@ -189,34 +190,49 @@ Within each directory, checks run in order `1 -> 2 -> 3` before moving to the pa
 
 ## `n1.lock` (TOML Lockfile)
 
-`n1.lock` records a **logical dependency graph** independent of the physical `node_modules` layout. Packages and map keys are always sorted deterministically for reproducible installs and minimal Git diffs.
+`n1.lock` (`lockfile_version = 2`) records a **cross-platform logical dependency graph** independent of the physical `node_modules` layout. Optional dependencies for all platforms are stored with their platform metadata (`optional`, `os`, `cpu`, `libc`, and `optional_dependencies`), and `n1` filters and downloads only the packages matching the current host at install time. Packages and map keys are always sorted deterministically for reproducible installs and minimal Git diffs.
 
 ```toml
-lockfile_version = 1
+lockfile_version = 2
 
 [root]
 name = "my-app"
 
 [root.dependencies]
-express = "^4.21.0"
+tsx = "^4.19.0"
 
 [root.dev_dependencies]
 typescript = "^5.7.0"
 
 [root.resolved]
-express = "4.21.2"
+tsx = "4.19.2"
 typescript = "5.7.2"
 
 [[packages]]
-name = "typescript"
-version = "5.7.2"
-resolved = "https://registry.npmjs.org/typescript/-/typescript-5.7.2.tgz"
+name = "@esbuild/linux-x64"
+version = "0.28.2"
+resolved = "https://registry.npmjs.org/@esbuild/linux-x64/-/linux-x64-0.28.2.tgz"
+integrity = "sha512-..."
+optional = true
+os = ["linux"]
+cpu = ["x64"]
+
+[[packages]]
+name = "esbuild"
+version = "0.28.2"
+resolved = "https://registry.npmjs.org/esbuild/-/esbuild-0.28.2.tgz"
 integrity = "sha512-..."
 
 [packages.bin]
-tsc = "bin/tsc"
-tsserver = "bin/tsserver"
+esbuild = "bin/esbuild"
+
+[packages.optional_dependencies]
+"@esbuild/darwin-arm64" = "0.28.2"
+"@esbuild/linux-x64" = "0.28.2"
+"@esbuild/win32-x64" = "0.28.2"
 ```
+
+> **Migrating from `lockfile_version = 1`**: Running `n1 install` (without `--frozen-lockfile`) automatically regenerates an older v1 `n1.lock` into v2 with `optionalDependencies` metadata. Under `--frozen-lockfile`, v1 lockfiles fail with guidance to regenerate.
 
 ---
 
@@ -253,6 +269,7 @@ tsserver = "bin/tsserver"
 | `N1_NODE_MIRROR` | `https://nodejs.org/dist` | Base URL for Node.js distribution downloads |
 | `N1_REGISTRY` | `https://registry.npmjs.org` | Base URL for the npm registry |
 | `N1_RELEASE_BASE_URL` | `https://github.com/tako-dayo8/n1/releases` | Base URL for `n1 upgrade` release downloads (useful for mirrors or testing) |
+| `N1_LIBC` | auto-detected (Linux only) | Override the detected Linux libc (`glibc` or `musl`) for `optionalDependencies` filtering; ignored on non-Linux hosts |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` | Go standard (`http.ProxyFromEnvironment`) | HTTP/HTTPS proxy configuration |
 
 For installer-specific environment variables (`N1_VERSION`, `N1_NO_MODIFY_PATH`), see [Installer Options](#installer-options).
@@ -265,7 +282,7 @@ To keep `n1` focused and reliable, the following are currently out of scope (man
 
 - **Strict (`pnpm`-style) `node_modules` layout**: Currently uses `HoistedLinker` (flat layout with nested conflict resolution). The `Linker` interface is already decoupled to support selectable layouts in future releases.
 - **Monorepo / Workspaces**: `package.json` `workspaces` is not yet supported.
-- **`optionalDependencies` & `peerDependencies`**: Automatic resolution (including OS/CPU filtering) is planned for a future release.
+- **`peerDependencies`**: Automatic resolution is planned for a future release.
 - **Lifecycle script auto-execution**: `preinstall` / `install` / `postinstall` / `prepare` and `pre<script>` / `post<script>` hooks in `n1 run` are not executed automatically.
 - **Private registry authentication**: `.npmrc` parsing and auth tokens are not yet supported.
 - **Foreign lockfile migration**: Importing/exporting `package-lock.json`, `pnpm-lock.yaml`, or `yarn.lock` is not supported.

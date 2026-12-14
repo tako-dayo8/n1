@@ -68,6 +68,7 @@ cmd/n1/             # エントリポイントと argv[0] シム振り分け（n
 internal/
 ├── cli/            # Cobra コマンド定義・フラグ・出力 UX
 ├── config/         # N1_HOME 構成・環境変数・シェル PATH 設定
+├── platform/       # ホスト OS/CPU/libc 検出（N1_LIBC 上書き含む）と npm プラットフォーム適合判定
 ├── project/        # package.json 読み書き・プロジェクトルート検出
 ├── toolchain/      # Node.js index キャッシュ・SemVer/LTS 解決・SHA-256 検証・展開・削除
 ├── shim/           # 透過 node シム（Unix は syscall.Exec、Windows は子プロセス実行）
@@ -102,7 +103,7 @@ scripts/            # ワンライナーインストーラ（install.sh, install
    ```bash
    git push -u origin feat/short-description
    ```
-6. **CI 通過とレビュー完了後にマージ**: Lint & Security、3 OS `-race` テスト、6 ターゲットクロスコンパイル、3 OS インストーラテストのすべてが通ることを確認します（初回コントリビュータの PR では、メンテナーの承認後に CI が実行されます）。
+6. **CI 通過とレビュー完了後にマージ**: [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)（Lint & Security、3 OS `-race` テスト、6 ターゲットクロスコンパイル、3 OS インストーラテスト）に加え、Draft でない PR で実行される実レジストリ 3 OS E2E ワークフロー（[`.github/workflows/e2e.yml`](./.github/workflows/e2e.yml)）のすべてが通ることを確認します（初回コントリビュータの PR では、メンテナーの承認後に CI が実行されます）。
 
 > メンテナーによる軽微なドキュメント修正や保守作業は柔軟に対応する場合がありますが、機能実装や挙動変更は PR と CI を通してマージします。
 
@@ -126,7 +127,7 @@ scripts/            # ワンライナーインストーラ（install.sh, install
 - `ci: update golangci-lint to v2.15.0`
 - `deps: bump cobra to v1.10.2`
 
-**よく使うスコープ**: `cli`, `config`, `project`, `toolchain`, `shim`, `registry`, `lockfile`, `store`, `linker`, `resolver`, `pkgmgr`, `globalpkg`, `selfupdate`, `runner`, `installer`, `ci`, `docs`, `deps`, `git`
+**よく使うスコープ**: `cli`, `config`, `platform`, `project`, `toolchain`, `shim`, `registry`, `lockfile`, `store`, `linker`, `resolver`, `pkgmgr`, `globalpkg`, `selfupdate`, `runner`, `installer`, `ci`, `docs`, `deps`, `git`
 
 ---
 

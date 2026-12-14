@@ -68,6 +68,7 @@ cmd/n1/             # Entrypoint and argv[0] shim dispatch (n1, n1x, node)
 internal/
 ├── cli/            # Cobra commands, flags, and user-facing output
 ├── config/         # N1_HOME layout, environment variables, shell PATH setup
+├── platform/       # Host OS/CPU/libc detection (N1_LIBC override) and npm platform matching
 ├── project/        # package.json I/O and project root discovery
 ├── toolchain/      # Node.js index cache, SemVer/LTS resolution, SHA-256, extraction & uninstall
 ├── shim/           # Transparent node shim (syscall.Exec on Unix, child process on Windows)
@@ -102,7 +103,7 @@ From `v0.1.0` onward, feature development and bug fixes follow a fork-and-PR wor
    ```bash
    git push -u origin feat/short-description
    ```
-6. **Pass CI and review**: All CI checks (Lint & Security, 3-OS `-race` Tests, 6-target Cross-Compile, and 3-OS Installer Tests) must pass before merging. For first-time contributors, a maintainer will approve CI execution on the PR.
+6. **Pass CI and review**: All CI checks in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) (Lint & Security, 3-OS `-race` Tests, 6-target Cross-Compile, and 3-OS Installer Tests) — plus the real-registry 3-OS E2E workflow ([`.github/workflows/e2e.yml`](./.github/workflows/e2e.yml)) on non-draft PRs — must pass before merging. For first-time contributors, a maintainer will approve CI execution on the PR.
 
 > Maintainers may handle trivial documentation or maintenance updates flexibly, while feature and behavioral changes go through PRs and CI.
 
@@ -126,7 +127,7 @@ From `v0.1.0` onward, feature development and bug fixes follow a fork-and-PR wor
 - `ci: update golangci-lint to v2.15.0`
 - `deps: bump cobra to v1.10.2`
 
-**Common scopes**: `cli`, `config`, `project`, `toolchain`, `shim`, `registry`, `lockfile`, `store`, `linker`, `resolver`, `pkgmgr`, `globalpkg`, `selfupdate`, `runner`, `installer`, `ci`, `docs`, `deps`, `git`.
+**Common scopes**: `cli`, `config`, `platform`, `project`, `toolchain`, `shim`, `registry`, `lockfile`, `store`, `linker`, `resolver`, `pkgmgr`, `globalpkg`, `selfupdate`, `runner`, `installer`, `ci`, `docs`, `deps`, `git`.
 
 ---
 
