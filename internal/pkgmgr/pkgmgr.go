@@ -36,7 +36,7 @@ var (
 
 	// ErrUnsupportedPlatform indicates that a required package does not support
 	// the target host OS, CPU architecture, or C library.
-	ErrUnsupportedPlatform = errors.New("package does not support this platform")
+	ErrUnsupportedPlatform = errors.New("does not support this platform")
 )
 
 // GraphReport summarizes filtering performed while building a linker.Graph.

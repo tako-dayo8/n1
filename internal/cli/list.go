@@ -12,6 +12,7 @@ import (
 	"github.com/tako-dayo8/n1/internal/config"
 	"github.com/tako-dayo8/n1/internal/globalpkg"
 	"github.com/tako-dayo8/n1/internal/lockfile"
+	"github.com/tako-dayo8/n1/internal/platform"
 	"github.com/tako-dayo8/n1/internal/project"
 )
 
@@ -65,6 +66,14 @@ func newListCmd(opts Options) *cobra.Command {
 				return err
 			}
 
+			var optResolved map[string]string
+			if len(pkg.OptionalDependencies) > 0 {
+				optResolved, err = filterOptionalResolvedForHost(pkg.OptionalDependencies, lf)
+				if err != nil {
+					return err
+				}
+			}
+
 			wroteSection := false
 			if len(pkg.Dependencies) > 0 {
 				if err := writeDependencySection(out, "Dependencies:", pkg.Dependencies, resolved); err != nil {
@@ -91,7 +100,7 @@ func newListCmd(opts Options) *cobra.Command {
 						return err
 					}
 				}
-				if err := writeDependencySection(out, "OptionalDependencies:", pkg.OptionalDependencies, resolved); err != nil {
+				if err := writeDependencySection(out, "OptionalDependencies:", pkg.OptionalDependencies, optResolved); err != nil {
 					return err
 				}
 			}
@@ -136,6 +145,34 @@ func writeGlobalPackageList(out io.Writer, entries []globalpkg.InstalledEntry) e
 	}
 
 	return nil
+}
+
+func filterOptionalResolvedForHost(optDeps map[string]string, lf *lockfile.Lockfile) (map[string]string, error) {
+	if lf == nil || len(lf.Root.Resolved) == 0 {
+		return nil, nil
+	}
+	if len(lf.Packages) == 0 {
+		return lf.Root.Resolved, nil
+	}
+
+	host, err := platform.Detect()
+	if err != nil {
+		return nil, err
+	}
+
+	pkgMap := lf.PackageMap()
+	filtered := make(map[string]string, len(optDeps))
+	for name := range optDeps {
+		ver, ok := lf.Root.Resolved[name]
+		if !ok || ver == "" {
+			continue
+		}
+		if p, exists := pkgMap[lockfile.PackageKey(name, ver)]; exists && !host.Matches(p.OS, p.CPU, p.Libc) {
+			continue
+		}
+		filtered[name] = ver
+	}
+	return filtered, nil
 }
 
 func writeDependencySection(out io.Writer, title string, deps, resolved map[string]string) error {
