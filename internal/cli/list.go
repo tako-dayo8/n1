@@ -60,7 +60,7 @@ func newListCmd(opts Options) *cobra.Command {
 				resolved = lf.Root.Resolved
 			}
 
-			if len(pkg.Dependencies) == 0 && len(pkg.DevDependencies) == 0 {
+			if len(pkg.Dependencies) == 0 && len(pkg.DevDependencies) == 0 && len(pkg.OptionalDependencies) == 0 {
 				_, err := fmt.Fprint(out, "Dependencies:\n  (none)\n")
 				return err
 			}
@@ -80,6 +80,18 @@ func newListCmd(opts Options) *cobra.Command {
 					}
 				}
 				if err := writeDependencySection(out, "DevDependencies:", pkg.DevDependencies, resolved); err != nil {
+					return err
+				}
+				wroteSection = true
+			}
+
+			if len(pkg.OptionalDependencies) > 0 {
+				if wroteSection {
+					if _, err := fmt.Fprintln(out); err != nil {
+						return err
+					}
+				}
+				if err := writeDependencySection(out, "OptionalDependencies:", pkg.OptionalDependencies, resolved); err != nil {
 					return err
 				}
 			}

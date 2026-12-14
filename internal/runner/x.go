@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,15 +11,15 @@ import (
 	"strings"
 
 	"github.com/tako-dayo8/n1/internal/config"
-	"github.com/tako-dayo8/n1/internal/linker"
 	"github.com/tako-dayo8/n1/internal/lockfile"
 	"github.com/tako-dayo8/n1/internal/pkgmgr"
+	"github.com/tako-dayo8/n1/internal/platform"
 	"github.com/tako-dayo8/n1/internal/project"
 	"github.com/tako-dayo8/n1/internal/registry"
 	"github.com/tako-dayo8/n1/internal/resolver"
 )
 
-const xReadyMarker = ".n1x-ready"
+const xReadyMarker = ".n1x-ready.v2"
 
 // RunX executes a package binary. When no explicit version range is specified
 // and a matching binary exists in the current project's node_modules/.bin, that
@@ -143,6 +142,15 @@ func (r *Runner) ensureXEnv(
 		return envDir, nil
 	}
 
+	host := pm.Platform
+	if host.IsZero() {
+		var err error
+		host, err = platform.Detect()
+		if err != nil {
+			return "", err
+		}
+	}
+
 	fetcher := resolver.MetaFetcher(pm.Registry)
 	if prefetched != nil {
 		fetcher = &prefetchedMetaFetcher{
@@ -156,13 +164,30 @@ func (r *Runner) ensureXEnv(
 	if err != nil {
 		return "", err
 	}
+	if pm.ProgressWriter != nil {
+		for _, w := range res.Warnings {
+			_, _ = fmt.Fprintf(pm.ProgressWriter, "Warning: %s\n", w)
+		}
+	}
 
 	pkgs := make([]lockfile.Package, 0, len(res.Packages))
 	for _, p := range res.Packages {
 		pkgs = append(pkgs, p)
 	}
 
-	if _, err := pm.EnsurePackages(ctx, pkgs); err != nil {
+	graph, _, err := pkgmgr.BuildLinkerGraph(res.RootResolved, pkgs, pm.Store, host)
+	if err != nil {
+		return "", err
+	}
+
+	filteredPkgs := make([]lockfile.Package, 0, len(graph.Packages))
+	for _, p := range pkgs {
+		if _, ok := graph.Packages[lockfile.PackageKey(p.Name, p.Version)]; ok {
+			filteredPkgs = append(filteredPkgs, p)
+		}
+	}
+
+	if _, err := pm.EnsurePackages(ctx, filteredPkgs); err != nil {
 		return "", err
 	}
 
@@ -176,21 +201,6 @@ func (r *Runner) ensureXEnv(
 			_ = os.RemoveAll(stageDir)
 		}
 	}()
-
-	graph := linker.Graph{
-		RootDeps: maps.Clone(res.RootResolved),
-		Packages: make(map[string]linker.PackageNode, len(res.Packages)),
-	}
-	for _, p := range res.Packages {
-		key := linker.PackageKey(p.Name, p.Version)
-		graph.Packages[key] = linker.PackageNode{
-			Name:         p.Name,
-			Version:      p.Version,
-			StoreDir:     pm.Store.PackageDir(p.Name, p.Version),
-			Bin:          maps.Clone(p.Bin),
-			Dependencies: maps.Clone(p.Dependencies),
-		}
-	}
 
 	if err := pm.Linker.Link(stageDir, graph); err != nil {
 		return "", fmt.Errorf("link n1x environment for %s@%s: %w", pkgName, resolvedVer, err)
@@ -228,11 +238,28 @@ type prefetchedMetaFetcher struct {
 	meta    *registry.PackageMeta
 }
 
+var _ resolver.VersionMetaFetcher = (*prefetchedMetaFetcher)(nil)
+
 func (f *prefetchedMetaFetcher) FetchPackageMeta(ctx context.Context, pkgName string) (*registry.PackageMeta, error) {
 	if pkgName == f.pkgName && f.meta != nil {
 		return f.meta, nil
 	}
 	return f.base.FetchPackageMeta(ctx, pkgName)
+}
+
+func (f *prefetchedMetaFetcher) FetchVersionMeta(ctx context.Context, pkgName, version string) (*registry.VersionMeta, error) {
+	if vf, ok := f.base.(resolver.VersionMetaFetcher); ok {
+		return vf.FetchVersionMeta(ctx, pkgName, version)
+	}
+	meta, err := f.FetchPackageMeta(ctx, pkgName)
+	if err != nil {
+		return nil, err
+	}
+	vm, err := resolver.MatchVersion(version, meta)
+	if err != nil {
+		return nil, err
+	}
+	return &vm, nil
 }
 
 func resolveWorkDir(startDir string) (string, error) {

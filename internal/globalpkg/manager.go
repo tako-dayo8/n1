@@ -17,6 +17,8 @@ import (
 	"github.com/tako-dayo8/n1/internal/config"
 	"github.com/tako-dayo8/n1/internal/linker"
 	"github.com/tako-dayo8/n1/internal/lockfile"
+	"github.com/tako-dayo8/n1/internal/pkgmgr"
+	"github.com/tako-dayo8/n1/internal/platform"
 	"github.com/tako-dayo8/n1/internal/registry"
 	"github.com/tako-dayo8/n1/internal/resolver"
 	"github.com/tako-dayo8/n1/internal/store"
@@ -37,6 +39,7 @@ type Manager struct {
 	Registry       *registry.Client
 	Store          *store.Store
 	Linker         linker.Linker
+	Platform       platform.Platform
 	Concurrency    int
 	ProgressWriter io.Writer
 }
@@ -80,6 +83,8 @@ type stagedPlan struct {
 	entry        InstalledEntry
 	prevEntry    *InstalledEntry
 	lockfile     *lockfile.Lockfile
+	graph        linker.Graph
+	report       pkgmgr.GraphReport
 	targetDir    string
 	stageDir     string
 	swapped      bool
@@ -154,6 +159,14 @@ func (m *Manager) Add(ctx context.Context, specs []string) (*AddResult, error) {
 		return nil, err
 	}
 
+	host := m.Platform
+	if host.IsZero() {
+		host, err = platform.Detect()
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	currentManifest, err := readManifest(m.Config.GlobalManifestFile())
 	if err != nil {
 		return nil, err
@@ -216,6 +229,9 @@ func (m *Manager) Add(ctx context.Context, specs []string) (*AddResult, error) {
 		if err != nil {
 			return nil, err
 		}
+		for _, w := range res.Warnings {
+			m.progressf("Warning: %s\n", w)
+		}
 
 		resolvedVer := strings.TrimSpace(res.RootResolved[ps.name])
 		if resolvedVer == "" {
@@ -233,7 +249,15 @@ func (m *Manager) Add(ctx context.Context, specs []string) (*AddResult, error) {
 		}
 
 		lf := buildLockfile(ps.name, declaredSpec, res)
-		allLockPkgs = append(allLockPkgs, lf.Packages...)
+		graph, report, err := pkgmgr.BuildLinkerGraph(lf.Root.Resolved, lf.Packages, st, host)
+		if err != nil {
+			return nil, err
+		}
+		for _, pkg := range lf.Packages {
+			if _, ok := graph.Packages[lockfile.PackageKey(pkg.Name, pkg.Version)]; ok {
+				allLockPkgs = append(allLockPkgs, pkg)
+			}
+		}
 
 		var prev *InstalledEntry
 		if old, exists := existingByName[ps.name]; exists {
@@ -250,6 +274,8 @@ func (m *Manager) Add(ctx context.Context, specs []string) (*AddResult, error) {
 			},
 			prevEntry: prev,
 			lockfile:  lf,
+			graph:     graph,
+			report:    report,
 			targetDir: targetDir,
 		})
 	}
@@ -309,11 +335,13 @@ func (m *Manager) Add(ctx context.Context, specs []string) (*AddResult, error) {
 		}
 		p.stageDir = stageDir
 
-		graph := buildLinkerGraph(p.lockfile, st)
-		if len(graph.Packages) > 0 {
-			m.progressf("Linking %s@%s (%d package(s))...\n", p.entry.Name, p.entry.Version, len(graph.Packages))
+		if p.report.SkippedOptional > 0 {
+			m.progressf("Linking %s@%s (%d package(s), %d platform-specific optional package(s) skipped for %s)...\n",
+				p.entry.Name, p.entry.Version, len(p.graph.Packages), p.report.SkippedOptional, host.String())
+		} else if len(p.graph.Packages) > 0 {
+			m.progressf("Linking %s@%s (%d package(s))...\n", p.entry.Name, p.entry.Version, len(p.graph.Packages))
 		}
-		if err := lnk.Link(stageDir, graph); err != nil {
+		if err := lnk.Link(stageDir, p.graph); err != nil {
 			return nil, fmt.Errorf("link isolated node_modules for %q: %w", p.entry.Name, err)
 		}
 		if err := lockfile.Write(stageDir, p.lockfile); err != nil {
@@ -810,11 +838,28 @@ type prefetchedMetaFetcher struct {
 	prefetched map[string]*registry.PackageMeta
 }
 
+var _ resolver.VersionMetaFetcher = (*prefetchedMetaFetcher)(nil)
+
 func (f *prefetchedMetaFetcher) FetchPackageMeta(ctx context.Context, pkgName string) (*registry.PackageMeta, error) {
 	if meta, ok := f.prefetched[pkgName]; ok && meta != nil {
 		return meta, nil
 	}
 	return f.base.FetchPackageMeta(ctx, pkgName)
+}
+
+func (f *prefetchedMetaFetcher) FetchVersionMeta(ctx context.Context, pkgName, version string) (*registry.VersionMeta, error) {
+	if vf, ok := f.base.(resolver.VersionMetaFetcher); ok {
+		return vf.FetchVersionMeta(ctx, pkgName, version)
+	}
+	meta, err := f.FetchPackageMeta(ctx, pkgName)
+	if err != nil {
+		return nil, err
+	}
+	vm, err := resolver.MatchVersion(version, meta)
+	if err != nil {
+		return nil, err
+	}
+	return &vm, nil
 }
 
 func buildLockfile(pkgName, declaredSpec string, res *resolver.Result) *lockfile.Lockfile {
@@ -831,12 +876,17 @@ func buildLockfile(pkgName, declaredSpec string, res *resolver.Result) *lockfile
 			lf.Packages = make([]lockfile.Package, 0, len(res.Packages))
 			for _, p := range res.Packages {
 				lf.Packages = append(lf.Packages, lockfile.Package{
-					Name:         p.Name,
-					Version:      p.Version,
-					Resolved:     p.Resolved,
-					Integrity:    p.Integrity,
-					Bin:          cloneNonEmptyMap(p.Bin),
-					Dependencies: cloneNonEmptyMap(p.Dependencies),
+					Name:                 p.Name,
+					Version:              p.Version,
+					Resolved:             p.Resolved,
+					Integrity:            p.Integrity,
+					Optional:             p.Optional,
+					OS:                   cloneNonEmptySlice(p.OS),
+					CPU:                  cloneNonEmptySlice(p.CPU),
+					Libc:                 cloneNonEmptySlice(p.Libc),
+					Bin:                  cloneNonEmptyMap(p.Bin),
+					Dependencies:         cloneNonEmptyMap(p.Dependencies),
+					OptionalDependencies: cloneNonEmptyMap(p.OptionalDependencies),
 				})
 			}
 		}
@@ -845,27 +895,16 @@ func buildLockfile(pkgName, declaredSpec string, res *resolver.Result) *lockfile
 	return lf
 }
 
-func buildLinkerGraph(lf *lockfile.Lockfile, st *store.Store) linker.Graph {
-	graph := linker.Graph{
-		RootDeps: cloneNonEmptyMap(lf.Root.Resolved),
-		Packages: make(map[string]linker.PackageNode, len(lf.Packages)),
-	}
-	for _, p := range lf.Packages {
-		key := linker.PackageKey(p.Name, p.Version)
-		graph.Packages[key] = linker.PackageNode{
-			Name:         p.Name,
-			Version:      p.Version,
-			StoreDir:     st.PackageDir(p.Name, p.Version),
-			Bin:          cloneNonEmptyMap(p.Bin),
-			Dependencies: cloneNonEmptyMap(p.Dependencies),
-		}
-	}
-	return graph
-}
-
 func cloneNonEmptyMap(m map[string]string) map[string]string {
 	if len(m) == 0 {
 		return nil
 	}
 	return maps.Clone(m)
+}
+
+func cloneNonEmptySlice(s []string) []string {
+	if len(s) == 0 {
+		return nil
+	}
+	return slices.Clone(s)
 }

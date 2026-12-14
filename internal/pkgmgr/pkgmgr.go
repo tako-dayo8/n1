@@ -1,12 +1,15 @@
 package pkgmgr
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/tako-dayo8/n1/internal/config"
 	"github.com/tako-dayo8/n1/internal/linker"
 	"github.com/tako-dayo8/n1/internal/lockfile"
+	"github.com/tako-dayo8/n1/internal/platform"
 	"github.com/tako-dayo8/n1/internal/project"
 	"github.com/tako-dayo8/n1/internal/registry"
 	"github.com/tako-dayo8/n1/internal/resolver"
@@ -27,9 +31,18 @@ var (
 	ErrFrozenLockfile = errors.New("n1.lock is missing or out of sync with package.json")
 
 	// ErrPackageNotInManifest indicates that a package requested for removal is
-	// not declared in package.json dependencies or devDependencies.
+	// not declared in package.json dependencies, devDependencies, or optionalDependencies.
 	ErrPackageNotInManifest = errors.New("package not found in package.json")
+
+	// ErrUnsupportedPlatform indicates that a required package does not support
+	// the target host OS, CPU architecture, or C library.
+	ErrUnsupportedPlatform = errors.New("package does not support this platform")
 )
+
+// GraphReport summarizes filtering performed while building a linker.Graph.
+type GraphReport struct {
+	SkippedOptional int
+}
 
 // Manager orchestrates dependency resolution, tarball caching, lockfile
 // management, and node_modules linking for a project.
@@ -38,6 +51,7 @@ type Manager struct {
 	Registry       *registry.Client
 	Store          *store.Store
 	Linker         linker.Linker
+	Platform       platform.Platform
 	Concurrency    int
 	ProgressWriter io.Writer
 }
@@ -109,15 +123,23 @@ func (m *Manager) Install(ctx context.Context, startDir string, frozen bool) (*I
 
 	lf, lfErr := lockfile.Read(projectDir)
 	if lfErr == nil && lf.MatchesManifest(pkg) {
-		downloaded, err := m.downloadMissing(ctx, reg, st, conc, lf.Packages)
+		host, err := resolveHostPlatform(m.Platform)
 		if err != nil {
 			return nil, err
 		}
 
-		graph := buildLinkerGraph(lf, st)
-		if len(graph.Packages) > 0 {
-			m.progressf("Linking %d package(s)...\n", len(graph.Packages))
+		graph, report, err := BuildLinkerGraph(lf.Root.Resolved, lf.Packages, st, host)
+		if err != nil {
+			return nil, err
 		}
+
+		filteredPkgs := filterPackagesForGraph(lf.Packages, graph)
+		downloaded, err := m.downloadMissing(ctx, reg, st, conc, filteredPkgs)
+		if err != nil {
+			return nil, err
+		}
+
+		m.logLinking(len(graph.Packages), report.SkippedOptional, host)
 		if err := lnk.Link(projectDir, graph); err != nil {
 			return nil, fmt.Errorf("link node_modules: %w", err)
 		}
@@ -130,33 +152,55 @@ func (m *Manager) Install(ctx context.Context, startDir string, frozen bool) (*I
 		}, nil
 	}
 
+	var verErr *lockfile.VersionError
+	isV1Lockfile := errors.As(lfErr, &verErr) && verErr.Got == 1
+
 	if frozen {
+		if isV1Lockfile {
+			return nil, fmt.Errorf("%w: %w; re-run \"n1 install\" without --frozen-lockfile to regenerate it", ErrFrozenLockfile, lfErr)
+		}
 		if lfErr != nil {
 			return nil, fmt.Errorf("%w: %w", ErrFrozenLockfile, lfErr)
 		}
 		return nil, fmt.Errorf("%w: package.json dependencies do not match %s", ErrFrozenLockfile, lockfile.LockfileName)
 	}
 
-	rootDeps := mergeRootDeps(pkg)
-	if len(rootDeps) > 0 {
+	host, err := resolveHostPlatform(m.Platform)
+	if err != nil {
+		return nil, err
+	}
+
+	if isV1Lockfile {
+		m.progressf("%s was created by an older n1 (lockfile_version 1); regenerating it with optionalDependencies support\n", lockfile.LockfileName)
+	}
+
+	rootDeps := resolver.RootDeps{
+		Required: mergeRootDeps(pkg),
+		Optional: pkg.OptionalDependencies,
+	}
+	if len(rootDeps.Required) > 0 || len(rootDeps.Optional) > 0 {
 		m.progressf("Resolving dependencies...\n")
 	}
 
-	res, err := resolver.Resolve(ctx, reg, rootDeps, conc)
+	res, err := resolver.ResolveGraph(ctx, reg, rootDeps, conc)
 	if err != nil {
 		return nil, err
 	}
+	m.emitWarnings(res.Warnings)
 
 	lf = buildLockfile(pkg, res)
-	downloaded, err := m.downloadMissing(ctx, reg, st, conc, lf.Packages)
+	graph, report, err := BuildLinkerGraph(lf.Root.Resolved, lf.Packages, st, host)
 	if err != nil {
 		return nil, err
 	}
 
-	graph := buildLinkerGraph(lf, st)
-	if len(graph.Packages) > 0 {
-		m.progressf("Linking %d package(s)...\n", len(graph.Packages))
+	filteredPkgs := filterPackagesForGraph(lf.Packages, graph)
+	downloaded, err := m.downloadMissing(ctx, reg, st, conc, filteredPkgs)
+	if err != nil {
+		return nil, err
 	}
+
+	m.logLinking(len(graph.Packages), report.SkippedOptional, host)
 	if err := lnk.Link(projectDir, graph); err != nil {
 		return nil, fmt.Errorf("link node_modules: %w", err)
 	}
@@ -216,6 +260,11 @@ func (m *Manager) Add(ctx context.Context, startDir string, specs []string, save
 		return nil, err
 	}
 
+	host, err := resolveHostPlatform(m.Platform)
+	if err != nil {
+		return nil, err
+	}
+
 	nextPkg := clonePackageJSON(pkg)
 	added := make(map[string]string, len(parsed))
 	prefetched := make(map[string]*registry.PackageMeta)
@@ -264,6 +313,10 @@ func (m *Manager) Add(ctx context.Context, startDir string, specs []string, save
 				nextPkg.DevDependencies = nil
 			}
 		}
+		delete(nextPkg.OptionalDependencies, ps.name)
+		if len(nextPkg.OptionalDependencies) == 0 {
+			nextPkg.OptionalDependencies = nil
+		}
 		added[ps.name] = declaredRange
 	}
 
@@ -275,21 +328,28 @@ func (m *Manager) Add(ctx context.Context, startDir string, specs []string, save
 		}
 	}
 
-	res, err := resolver.Resolve(ctx, fetcher, mergeRootDeps(nextPkg), conc)
+	res, err := resolver.ResolveGraph(ctx, fetcher, resolver.RootDeps{
+		Required: mergeRootDeps(nextPkg),
+		Optional: nextPkg.OptionalDependencies,
+	}, conc)
 	if err != nil {
 		return nil, err
 	}
+	m.emitWarnings(res.Warnings)
 
 	lf := buildLockfile(nextPkg, res)
-	downloaded, err := m.downloadMissing(ctx, reg, st, conc, lf.Packages)
+	graph, report, err := BuildLinkerGraph(lf.Root.Resolved, lf.Packages, st, host)
 	if err != nil {
 		return nil, err
 	}
 
-	graph := buildLinkerGraph(lf, st)
-	if len(graph.Packages) > 0 {
-		m.progressf("Linking %d package(s)...\n", len(graph.Packages))
+	filteredPkgs := filterPackagesForGraph(lf.Packages, graph)
+	downloaded, err := m.downloadMissing(ctx, reg, st, conc, filteredPkgs)
+	if err != nil {
+		return nil, err
 	}
+
+	m.logLinking(len(graph.Packages), report.SkippedOptional, host)
 	if err := lnk.Link(projectDir, graph); err != nil {
 		return nil, fmt.Errorf("link node_modules: %w", err)
 	}
@@ -350,7 +410,8 @@ func (m *Manager) Remove(ctx context.Context, startDir string, names []string) (
 	for _, name := range cleaned {
 		_, inDeps := nextPkg.Dependencies[name]
 		_, inDevDeps := nextPkg.DevDependencies[name]
-		if !inDeps && !inDevDeps {
+		_, inOptDeps := nextPkg.OptionalDependencies[name]
+		if !inDeps && !inDevDeps && !inOptDeps {
 			return nil, fmt.Errorf("%q: %w", name, ErrPackageNotInManifest)
 		}
 	}
@@ -358,6 +419,7 @@ func (m *Manager) Remove(ctx context.Context, startDir string, names []string) (
 	for _, name := range cleaned {
 		delete(nextPkg.Dependencies, name)
 		delete(nextPkg.DevDependencies, name)
+		delete(nextPkg.OptionalDependencies, name)
 	}
 	if len(nextPkg.Dependencies) == 0 {
 		nextPkg.Dependencies = nil
@@ -365,30 +427,45 @@ func (m *Manager) Remove(ctx context.Context, startDir string, names []string) (
 	if len(nextPkg.DevDependencies) == 0 {
 		nextPkg.DevDependencies = nil
 	}
+	if len(nextPkg.OptionalDependencies) == 0 {
+		nextPkg.OptionalDependencies = nil
+	}
 
 	if err := m.Config.EnsureDirs(); err != nil {
 		return nil, err
 	}
 
-	remainingRootDeps := mergeRootDeps(nextPkg)
-	if len(remainingRootDeps) > 0 {
-		m.progressf("Resolving dependencies...\n")
-	}
-
-	res, err := resolver.Resolve(ctx, reg, remainingRootDeps, conc)
+	host, err := resolveHostPlatform(m.Platform)
 	if err != nil {
 		return nil, err
 	}
 
+	remainingRootDeps := resolver.RootDeps{
+		Required: mergeRootDeps(nextPkg),
+		Optional: nextPkg.OptionalDependencies,
+	}
+	if len(remainingRootDeps.Required) > 0 || len(remainingRootDeps.Optional) > 0 {
+		m.progressf("Resolving dependencies...\n")
+	}
+
+	res, err := resolver.ResolveGraph(ctx, reg, remainingRootDeps, conc)
+	if err != nil {
+		return nil, err
+	}
+	m.emitWarnings(res.Warnings)
+
 	lf := buildLockfile(nextPkg, res)
-	if _, err := m.downloadMissing(ctx, reg, st, conc, lf.Packages); err != nil {
+	graph, report, err := BuildLinkerGraph(lf.Root.Resolved, lf.Packages, st, host)
+	if err != nil {
 		return nil, err
 	}
 
-	graph := buildLinkerGraph(lf, st)
-	if len(graph.Packages) > 0 {
-		m.progressf("Linking %d package(s)...\n", len(graph.Packages))
+	filteredPkgs := filterPackagesForGraph(lf.Packages, graph)
+	if _, err := m.downloadMissing(ctx, reg, st, conc, filteredPkgs); err != nil {
+		return nil, err
 	}
+
+	m.logLinking(len(graph.Packages), report.SkippedOptional, host)
 	if err := lnk.Link(projectDir, graph); err != nil {
 		return nil, fmt.Errorf("link node_modules: %w", err)
 	}
@@ -534,16 +611,57 @@ func (m *Manager) progressf(format string, args ...any) {
 	_, _ = fmt.Fprintf(m.ProgressWriter, format, args...)
 }
 
+func (m *Manager) emitWarnings(warnings []string) {
+	for _, w := range warnings {
+		m.progressf("Warning: %s\n", w)
+	}
+}
+
+func (m *Manager) logLinking(linkedCount, skippedOptional int, host platform.Platform) {
+	if skippedOptional > 0 {
+		m.progressf("Linking %d package(s) (%d platform-specific optional package(s) skipped for %s)...\n",
+			linkedCount, skippedOptional, host.String())
+		return
+	}
+	if linkedCount > 0 {
+		m.progressf("Linking %d package(s)...\n", linkedCount)
+	}
+}
+
 type prefetchedMetaFetcher struct {
 	base       resolver.MetaFetcher
 	prefetched map[string]*registry.PackageMeta
 }
+
+var _ resolver.VersionMetaFetcher = (*prefetchedMetaFetcher)(nil)
 
 func (f *prefetchedMetaFetcher) FetchPackageMeta(ctx context.Context, pkgName string) (*registry.PackageMeta, error) {
 	if meta, ok := f.prefetched[pkgName]; ok && meta != nil {
 		return meta, nil
 	}
 	return f.base.FetchPackageMeta(ctx, pkgName)
+}
+
+func (f *prefetchedMetaFetcher) FetchVersionMeta(ctx context.Context, pkgName, version string) (*registry.VersionMeta, error) {
+	if vf, ok := f.base.(resolver.VersionMetaFetcher); ok {
+		return vf.FetchVersionMeta(ctx, pkgName, version)
+	}
+	meta, err := f.FetchPackageMeta(ctx, pkgName)
+	if err != nil {
+		return nil, err
+	}
+	vm, err := resolver.MatchVersion(version, meta)
+	if err != nil {
+		return nil, err
+	}
+	return &vm, nil
+}
+
+func resolveHostPlatform(p platform.Platform) (platform.Platform, error) {
+	if !p.IsZero() {
+		return p, nil
+	}
+	return platform.Detect()
 }
 
 func mergeRootDeps(pkg *project.PackageJSON) map[string]string {
@@ -568,9 +686,10 @@ func buildLockfile(pkg *project.PackageJSON, res *resolver.Result) *lockfile.Loc
 	lf := &lockfile.Lockfile{
 		LockfileVersion: lockfile.CurrentVersion,
 		Root: lockfile.Root{
-			Name:            pkg.Name,
-			Dependencies:    cloneNonEmptyMap(pkg.Dependencies),
-			DevDependencies: cloneNonEmptyMap(pkg.DevDependencies),
+			Name:                 pkg.Name,
+			Dependencies:         cloneNonEmptyMap(pkg.Dependencies),
+			DevDependencies:      cloneNonEmptyMap(pkg.DevDependencies),
+			OptionalDependencies: cloneNonEmptyMap(pkg.OptionalDependencies),
 		},
 	}
 	if res != nil {
@@ -579,12 +698,17 @@ func buildLockfile(pkg *project.PackageJSON, res *resolver.Result) *lockfile.Loc
 			lf.Packages = make([]lockfile.Package, 0, len(res.Packages))
 			for _, p := range res.Packages {
 				lf.Packages = append(lf.Packages, lockfile.Package{
-					Name:         p.Name,
-					Version:      p.Version,
-					Resolved:     p.Resolved,
-					Integrity:    p.Integrity,
-					Bin:          cloneNonEmptyMap(p.Bin),
-					Dependencies: cloneNonEmptyMap(p.Dependencies),
+					Name:                 p.Name,
+					Version:              p.Version,
+					Resolved:             p.Resolved,
+					Integrity:            p.Integrity,
+					Optional:             p.Optional,
+					OS:                   cloneNonEmptySlice(p.OS),
+					CPU:                  cloneNonEmptySlice(p.CPU),
+					Libc:                 cloneNonEmptySlice(p.Libc),
+					Bin:                  cloneNonEmptyMap(p.Bin),
+					Dependencies:         cloneNonEmptyMap(p.Dependencies),
+					OptionalDependencies: cloneNonEmptyMap(p.OptionalDependencies),
 				})
 			}
 		}
@@ -593,22 +717,165 @@ func buildLockfile(pkg *project.PackageJSON, res *resolver.Result) *lockfile.Loc
 	return lf
 }
 
-func buildLinkerGraph(lf *lockfile.Lockfile, st *store.Store) linker.Graph {
-	graph := linker.Graph{
-		RootDeps: cloneNonEmptyMap(lf.Root.Resolved),
-		Packages: make(map[string]linker.PackageNode, len(lf.Packages)),
+// BuildLinkerGraph constructs a host-filtered linker.Graph from the resolved
+// root dependencies and lockfile packages. Optional packages incompatible with
+// host (along with descendants reachable only through them) are omitted and
+// counted in GraphReport.SkippedOptional. Required packages incompatible with
+// host return an error wrapping ErrUnsupportedPlatform.
+func BuildLinkerGraph(
+	rootResolved map[string]string,
+	pkgs []lockfile.Package,
+	st *store.Store,
+	host platform.Platform,
+) (linker.Graph, GraphReport, error) {
+	resolvedHost, err := resolveHostPlatform(host)
+	if err != nil {
+		return linker.Graph{}, GraphReport{}, err
 	}
-	for _, p := range lf.Packages {
-		key := linker.PackageKey(p.Name, p.Version)
-		graph.Packages[key] = linker.PackageNode{
-			Name:         p.Name,
-			Version:      p.Version,
-			StoreDir:     st.PackageDir(p.Name, p.Version),
-			Bin:          cloneNonEmptyMap(p.Bin),
-			Dependencies: cloneNonEmptyMap(p.Dependencies),
+
+	pkgMap := make(map[string]lockfile.Package, len(pkgs))
+	for _, p := range pkgs {
+		pkgMap[lockfile.PackageKey(p.Name, p.Version)] = p
+	}
+
+	graph := linker.Graph{
+		Packages: make(map[string]linker.PackageNode),
+	}
+	var report GraphReport
+	if len(rootResolved) == 0 {
+		return graph, report, nil
+	}
+
+	rootDeps := make(map[string]string, len(rootResolved))
+	visited := make(map[string]bool)
+	skipped := make(map[string]bool)
+	queue := make([]string, 0, len(rootResolved))
+
+	checkPackage := func(name, version string) (lockfile.Package, bool, error) {
+		key := lockfile.PackageKey(name, version)
+		p, ok := pkgMap[key]
+		if !ok {
+			return lockfile.Package{}, false, fmt.Errorf("missing package %s in lockfile", key)
+		}
+		if !resolvedHost.Matches(p.OS, p.CPU, p.Libc) {
+			if p.Optional {
+				skipped[key] = true
+				return lockfile.Package{}, false, nil
+			}
+			return lockfile.Package{}, false, fmt.Errorf(
+				"package %s@%s %w: requires %s, host is %s",
+				p.Name,
+				p.Version,
+				ErrUnsupportedPlatform,
+				formatRequirements(p.OS, p.CPU, p.Libc),
+				resolvedHost.String(),
+			)
+		}
+		return p, true, nil
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(rootResolved)) {
+		ver := rootResolved[name]
+		p, include, err := checkPackage(name, ver)
+		if err != nil {
+			return linker.Graph{}, GraphReport{}, err
+		}
+		if !include {
+			continue
+		}
+		rootDeps[name] = ver
+		key := lockfile.PackageKey(p.Name, p.Version)
+		if !visited[key] {
+			visited[key] = true
+			queue = append(queue, key)
 		}
 	}
-	return graph
+
+	for head := 0; head < len(queue); head++ {
+		key := queue[head]
+		p := pkgMap[key]
+
+		var nodeDeps map[string]string
+		addChild := func(depName, depVer string) error {
+			child, include, err := checkPackage(depName, depVer)
+			if err != nil {
+				return err
+			}
+			if !include {
+				return nil
+			}
+			if nodeDeps == nil {
+				nodeDeps = make(map[string]string)
+			}
+			nodeDeps[depName] = depVer
+			childKey := lockfile.PackageKey(child.Name, child.Version)
+			if !visited[childKey] {
+				visited[childKey] = true
+				queue = append(queue, childKey)
+			}
+			return nil
+		}
+
+		for _, depName := range slices.Sorted(maps.Keys(p.Dependencies)) {
+			if _, overriddenByOpt := p.OptionalDependencies[depName]; overriddenByOpt {
+				continue
+			}
+			if err := addChild(depName, p.Dependencies[depName]); err != nil {
+				return linker.Graph{}, GraphReport{}, err
+			}
+		}
+		for _, optName := range slices.Sorted(maps.Keys(p.OptionalDependencies)) {
+			if err := addChild(optName, p.OptionalDependencies[optName]); err != nil {
+				return linker.Graph{}, GraphReport{}, err
+			}
+		}
+
+		storeDir := ""
+		if st != nil {
+			storeDir = st.PackageDir(p.Name, p.Version)
+		}
+		graph.Packages[linker.PackageKey(p.Name, p.Version)] = linker.PackageNode{
+			Name:         p.Name,
+			Version:      p.Version,
+			StoreDir:     storeDir,
+			Bin:          cloneNonEmptyMap(p.Bin),
+			Dependencies: nodeDeps,
+		}
+	}
+
+	graph.RootDeps = cloneNonEmptyMap(rootDeps)
+	report.SkippedOptional = len(skipped)
+	return graph, report, nil
+}
+
+func filterPackagesForGraph(pkgs []lockfile.Package, graph linker.Graph) []lockfile.Package {
+	if len(pkgs) == 0 || len(graph.Packages) == 0 {
+		return nil
+	}
+	filtered := make([]lockfile.Package, 0, len(graph.Packages))
+	for _, p := range pkgs {
+		if _, ok := graph.Packages[lockfile.PackageKey(p.Name, p.Version)]; ok {
+			filtered = append(filtered, p)
+		}
+	}
+	return filtered
+}
+
+func formatRequirements(osList, cpuList, libcList []string) string {
+	parts := make([]string, 0, 3)
+	if len(osList) > 0 {
+		parts = append(parts, fmt.Sprintf("os=%v", osList))
+	}
+	if len(cpuList) > 0 {
+		parts = append(parts, fmt.Sprintf("cpu=%v", cpuList))
+	}
+	if len(libcList) > 0 {
+		parts = append(parts, fmt.Sprintf("libc=%v", libcList))
+	}
+	if len(parts) == 0 {
+		return "platform constraints"
+	}
+	return strings.Join(parts, " ")
 }
 
 func clonePackageJSON(pkg *project.PackageJSON) *project.PackageJSON {
@@ -616,18 +883,25 @@ func clonePackageJSON(pkg *project.PackageJSON) *project.PackageJSON {
 		return &project.PackageJSON{}
 	}
 	cp := &project.PackageJSON{
-		Name:            pkg.Name,
-		Version:         pkg.Version,
-		Description:     pkg.Description,
-		Private:         pkg.Private,
-		Scripts:         maps.Clone(pkg.Scripts),
-		Dependencies:    maps.Clone(pkg.Dependencies),
-		DevDependencies: maps.Clone(pkg.DevDependencies),
-		Bin:             pkg.Bin,
+		Name:                 pkg.Name,
+		Version:              pkg.Version,
+		Description:          pkg.Description,
+		Private:              pkg.Private,
+		Scripts:              maps.Clone(pkg.Scripts),
+		Dependencies:         maps.Clone(pkg.Dependencies),
+		DevDependencies:      maps.Clone(pkg.DevDependencies),
+		OptionalDependencies: maps.Clone(pkg.OptionalDependencies),
+		Bin:                  pkg.Bin,
 	}
 	if pkg.Engines != nil {
 		e := *pkg.Engines
 		cp.Engines = &e
+	}
+	if len(pkg.Extra) > 0 {
+		cp.Extra = make(map[string]json.RawMessage, len(pkg.Extra))
+		for k, v := range pkg.Extra {
+			cp.Extra[k] = bytes.Clone(v)
+		}
 	}
 	return cp
 }
@@ -637,4 +911,11 @@ func cloneNonEmptyMap(m map[string]string) map[string]string {
 		return nil
 	}
 	return maps.Clone(m)
+}
+
+func cloneNonEmptySlice(s []string) []string {
+	if len(s) == 0 {
+		return nil
+	}
+	return slices.Clone(s)
 }
