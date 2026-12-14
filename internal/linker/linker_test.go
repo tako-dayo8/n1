@@ -1,14 +1,21 @@
 package linker_test
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha512"
+	"encoding/base64"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/tako-dayo8/n1/internal/linker"
+	"github.com/tako-dayo8/n1/internal/store"
 )
 
 func makeStorePkg(t *testing.T, storeRoot, dirName string, files map[string]string) string {
@@ -928,4 +935,137 @@ func TestHoistedLinkerLinkSymlinkSecurityAndCleanup(t *testing.T) {
 		}
 		assertFileContent(t, symPath, "module.exports = 'ok';")
 	})
+}
+
+func TestHoistedLinkerPreservesExecutableBitFromTarball(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("executable mode bits are POSIX-specific")
+	}
+
+	tmp := t.TempDir()
+	storeRoot := filepath.Join(tmp, "store")
+	storeTmp := filepath.Join(tmp, "tmp")
+	projectDir := filepath.Join(tmp, "project")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatalf("mkdir project: %v", err)
+	}
+
+	// Build a tarball resembling a native optional binary package (e.g. @esbuild/linux-x64)
+	// that ships a 0755 executable at bin/esbuild without declaring a package.json "bin" entry.
+	var tgzBuf bytes.Buffer
+	gzw := gzip.NewWriter(&tgzBuf)
+	tw := tar.NewWriter(gzw)
+
+	for _, dir := range []string{"package/", "package/bin/"} {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     dir,
+			Typeflag: tar.TypeDir,
+			Mode:     0o755,
+		}); err != nil {
+			t.Fatalf("write tar dir header %q: %v", dir, err)
+		}
+	}
+
+	entries := []struct {
+		name string
+		mode int64
+		body []byte
+	}{
+		{
+			name: "package/package.json",
+			mode: 0o644,
+			body: []byte(`{"name":"@esbuild/linux-x64","version":"0.28.2"}` + "\n"),
+		},
+		{
+			name: "package/bin/esbuild",
+			mode: 0o755,
+			body: []byte("#!/bin/sh\necho esbuild-exec-ok\n"),
+		},
+	}
+	for _, e := range entries {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     e.name,
+			Typeflag: tar.TypeReg,
+			Mode:     e.mode,
+			Size:     int64(len(e.body)),
+		}); err != nil {
+			t.Fatalf("write tar header %q: %v", e.name, err)
+		}
+		if _, err := tw.Write(e.body); err != nil {
+			t.Fatalf("write tar body %q: %v", e.name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar writer: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("close gzip writer: %v", err)
+	}
+
+	tarballBytes := tgzBuf.Bytes()
+	sum := sha512.Sum512(tarballBytes)
+	integrity := "sha512-" + base64.StdEncoding.EncodeToString(sum[:])
+
+	tarballPath := filepath.Join(tmp, "esbuild-linux-x64.tgz")
+	if err := os.WriteFile(tarballPath, tarballBytes, 0o644); err != nil {
+		t.Fatalf("write tarball: %v", err)
+	}
+
+	st := store.New(storeRoot, storeTmp)
+	pkgStoreDir, err := st.PutTarball("@esbuild/linux-x64", "0.28.2", tarballPath, integrity)
+	if err != nil {
+		t.Fatalf("store.PutTarball: %v", err)
+	}
+
+	storeBin := filepath.Join(pkgStoreDir, "bin", "esbuild")
+	storeInfo, err := os.Stat(storeBin)
+	if err != nil {
+		t.Fatalf("stat store binary %s: %v", storeBin, err)
+	}
+	if storeInfo.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("expected extracted store binary %s to be executable, got mode %o", storeBin, storeInfo.Mode().Perm())
+	}
+
+	graph := linker.Graph{
+		RootDeps: map[string]string{
+			"@esbuild/linux-x64": "0.28.2",
+		},
+		Packages: map[string]linker.PackageNode{
+			"@esbuild/linux-x64@0.28.2": {
+				Name:     "@esbuild/linux-x64",
+				Version:  "0.28.2",
+				StoreDir: pkgStoreDir,
+			},
+		},
+	}
+
+	if err := linker.NewHoistedLinker().Link(projectDir, graph); err != nil {
+		t.Fatalf("HoistedLinker.Link: %v", err)
+	}
+
+	linkedBin := filepath.Join(projectDir, "node_modules", "@esbuild", "linux-x64", "bin", "esbuild")
+	linkedInfo, err := os.Stat(linkedBin)
+	if err != nil {
+		t.Fatalf("stat linked binary %s: %v", linkedBin, err)
+	}
+	if linkedInfo.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("expected linked binary %s to preserve executable bit (mode & 0o111 != 0), got mode %o", linkedBin, linkedInfo.Mode().Perm())
+	}
+
+	out, err := exec.Command(linkedBin).Output()
+	if err != nil {
+		t.Fatalf("execute linked binary %s: %v", linkedBin, err)
+	}
+	if string(out) != "esbuild-exec-ok\n" {
+		t.Errorf("linked binary output = %q, want %q", string(out), "esbuild-exec-ok\n")
+	}
+
+	linkedPkgJSON := filepath.Join(projectDir, "node_modules", "@esbuild", "linux-x64", "package.json")
+	pkgJSONInfo, err := os.Stat(linkedPkgJSON)
+	if err != nil {
+		t.Fatalf("stat linked package.json: %v", err)
+	}
+	if pkgJSONInfo.Mode().Perm()&0o111 != 0 {
+		t.Errorf("expected non-executable package.json to keep non-executable mode, got %o", pkgJSONInfo.Mode().Perm())
+	}
 }

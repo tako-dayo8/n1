@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,6 +25,7 @@ import (
 	"testing"
 
 	"github.com/tako-dayo8/n1/internal/config"
+	"github.com/tako-dayo8/n1/internal/platform"
 	"github.com/tako-dayo8/n1/internal/project"
 	"github.com/tako-dayo8/n1/internal/registry"
 	"github.com/tako-dayo8/n1/internal/runner"
@@ -237,10 +239,15 @@ func buildFakeNodeArchive(t *testing.T, platform toolchain.Platform, version str
 }
 
 type mockVersionSpec struct {
-	Version      string
-	Dependencies map[string]string
-	Bin          any // string or map[string]string
-	Files        map[string]string
+	Version              string
+	Dependencies         map[string]string
+	OptionalDependencies map[string]string
+	OS                   []string
+	CPU                  []string
+	Libc                 []string
+	OmitLibcInPackument  bool
+	Bin                  any // string or map[string]string
+	Files                map[string]string
 }
 
 type mockPkgEntry struct {
@@ -260,18 +267,21 @@ type mockNPMRegistry struct {
 	packages map[string]mockPkgEntry
 	tarballs map[string]builtTarball
 
-	metaHits    atomic.Int64
-	meta304Hits atomic.Int64
-	tarballHits atomic.Int64
+	tarballDownloads map[string]int // "<name>@<version>" -> count (guarded by mu)
+	metaHits         atomic.Int64
+	versionMetaHits  atomic.Int64
+	meta304Hits      atomic.Int64
+	tarballHits      atomic.Int64
 }
 
 func newMockNPMRegistry(t *testing.T, pkgs map[string]mockPkgEntry) *mockNPMRegistry {
 	t.Helper()
 
 	r := &mockNPMRegistry{
-		t:        t,
-		packages: make(map[string]mockPkgEntry, len(pkgs)),
-		tarballs: make(map[string]builtTarball),
+		t:                t,
+		packages:         make(map[string]mockPkgEntry, len(pkgs)),
+		tarballs:         make(map[string]builtTarball),
+		tarballDownloads: make(map[string]int),
 	}
 
 	for name, entry := range pkgs {
@@ -301,6 +311,12 @@ func (r *mockNPMRegistry) URL() string {
 	return r.server.URL
 }
 
+func (r *mockNPMRegistry) tarballDownloadCount(pkgKey string) int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.tarballDownloads[pkgKey]
+}
+
 func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 	if strings.HasPrefix(req.URL.Path, "/tarballs/") {
 		r.tarballHits.Add(1)
@@ -318,10 +334,14 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		pkgName := config.DecodePackageName(encodedName)
 		ver := strings.TrimSuffix(fileName, ".tgz")
+		pkgKey := pkgName + "@" + ver
 
-		r.mu.RLock()
-		tb, ok := r.tarballs[pkgName+"@"+ver]
-		r.mu.RUnlock()
+		r.mu.Lock()
+		tb, ok := r.tarballs[pkgKey]
+		if ok {
+			r.tarballDownloads[pkgKey]++
+		}
+		r.mu.Unlock()
 		if !ok {
 			http.NotFound(w, req)
 			return
@@ -337,8 +357,19 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	pkgName := strings.TrimPrefix(req.URL.Path, "/")
-	if strings.HasPrefix(pkgName, "@") && !strings.Contains(req.URL.EscapedPath(), "%2f") && !strings.Contains(req.URL.EscapedPath(), "%2F") {
+	escaped := strings.TrimPrefix(req.URL.EscapedPath(), "/")
+	encodedPkg, encodedVer, hasVer := strings.Cut(escaped, "/")
+	if hasVer && strings.Contains(encodedVer, "/") {
+		http.NotFound(w, req)
+		return
+	}
+
+	pkgName, err := url.PathUnescape(encodedPkg)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("invalid package path %q: %v", escaped, err), http.StatusBadRequest)
+		return
+	}
+	if strings.HasPrefix(pkgName, "@") && !strings.Contains(encodedPkg, "%2f") && !strings.Contains(encodedPkg, "%2F") {
 		http.Error(w, fmt.Sprintf("scoped package path %q must encode slash as %%2f", req.URL.EscapedPath()), http.StatusBadRequest)
 		return
 	}
@@ -351,29 +382,94 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	type rawDist struct {
+		Tarball   string `json:"tarball"`
+		Integrity string `json:"integrity"`
+	}
+	type rawVersion struct {
+		Name                 string            `json:"name"`
+		Version              string            `json:"version"`
+		Dependencies         map[string]string `json:"dependencies,omitempty"`
+		OptionalDependencies map[string]string `json:"optionalDependencies,omitempty"`
+		OS                   []string          `json:"os,omitempty"`
+		CPU                  []string          `json:"cpu,omitempty"`
+		Libc                 []string          `json:"libc,omitempty"`
+		Bin                  any               `json:"bin,omitempty"`
+		Dist                 rawDist           `json:"dist"`
+	}
+	type rawMeta struct {
+		Name     string                `json:"name"`
+		DistTags map[string]string     `json:"dist-tags,omitempty"`
+		Versions map[string]rawVersion `json:"versions"`
+	}
+
+	buildRawVersion := func(v string, spec mockVersionSpec, forPackument bool) rawVersion {
+		r.mu.RLock()
+		tb := r.tarballs[pkgName+"@"+v]
+		r.mu.RUnlock()
+		tarballURL := fmt.Sprintf("%s/tarballs/%s/%s.tgz", r.server.URL, config.EncodePackageName(pkgName), v)
+		libc := spec.Libc
+		if forPackument && spec.OmitLibcInPackument {
+			libc = nil
+		}
+		return rawVersion{
+			Name:                 pkgName,
+			Version:              v,
+			Dependencies:         spec.Dependencies,
+			OptionalDependencies: spec.OptionalDependencies,
+			OS:                   spec.OS,
+			CPU:                  spec.CPU,
+			Libc:                 libc,
+			Bin:                  spec.Bin,
+			Dist: rawDist{
+				Tarball:   tarballURL,
+				Integrity: tb.integrity,
+			},
+		}
+	}
+
+	if hasVer {
+		r.versionMetaHits.Add(1)
+		wantVer, err := url.PathUnescape(encodedVer)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("invalid version path %q: %v", encodedVer, err), http.StatusBadRequest)
+			return
+		}
+		var foundSpec mockVersionSpec
+		var foundVer string
+		found := false
+		for ver, spec := range entry.Versions {
+			v := spec.Version
+			if v == "" {
+				v = ver
+			}
+			if v == wantVer {
+				foundSpec = spec
+				foundVer = v
+				found = true
+				break
+			}
+		}
+		if !found {
+			http.NotFound(w, req)
+			return
+		}
+		payload, err := json.Marshal(buildRawVersion(foundVer, foundSpec, false))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(payload)
+		return
+	}
+
 	etag := fmt.Sprintf(`"mock-%s"`, config.EncodePackageName(pkgName))
 	if req.Header.Get("If-None-Match") == etag {
 		r.meta304Hits.Add(1)
 		w.Header().Set("ETag", etag)
 		w.WriteHeader(http.StatusNotModified)
 		return
-	}
-
-	type rawDist struct {
-		Tarball   string `json:"tarball"`
-		Integrity string `json:"integrity"`
-	}
-	type rawVersion struct {
-		Name         string            `json:"name"`
-		Version      string            `json:"version"`
-		Dependencies map[string]string `json:"dependencies,omitempty"`
-		Bin          any               `json:"bin,omitempty"`
-		Dist         rawDist           `json:"dist"`
-	}
-	type rawMeta struct {
-		Name     string                `json:"name"`
-		DistTags map[string]string     `json:"dist-tags,omitempty"`
-		Versions map[string]rawVersion `json:"versions"`
 	}
 
 	meta := rawMeta{
@@ -386,18 +482,7 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 		if v == "" {
 			v = ver
 		}
-		tb := r.tarballs[pkgName+"@"+v]
-		tarballURL := fmt.Sprintf("%s/tarballs/%s/%s.tgz", r.server.URL, config.EncodePackageName(pkgName), v)
-		meta.Versions[v] = rawVersion{
-			Name:         pkgName,
-			Version:      v,
-			Dependencies: spec.Dependencies,
-			Bin:          spec.Bin,
-			Dist: rawDist{
-				Tarball:   tarballURL,
-				Integrity: tb.integrity,
-			},
-		}
+		meta.Versions[v] = buildRawVersion(v, spec, true)
 	}
 
 	payload, err := json.Marshal(meta)
@@ -1398,6 +1483,288 @@ func TestRunX(t *testing.T) {
 		}
 		if err := (&runner.Runner{}).RunX(context.Background(), workDir, "foo", nil); err == nil {
 			t.Errorf("Runner with nil Config expected error, got nil")
+		}
+	})
+}
+
+func TestRunXOptionalDependenciesAndLegacyMarker(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script assertions run on Unix")
+	}
+
+	t.Run("downloads and links only host-matching optional binary package via Platform injection", func(t *testing.T) {
+		const ver = "0.28.2"
+		allPlatformPkgs := []string{
+			"@x-esbuild/linux-x64",
+			"@x-esbuild/linux-x64-musl",
+			"@x-esbuild/darwin-arm64",
+			"@x-esbuild/win32-x64",
+		}
+
+		pkgs := map[string]mockPkgEntry{
+			"x-esbuild": {
+				DistTags: map[string]string{"latest": ver},
+				Versions: map[string]mockVersionSpec{
+					ver: {
+						Version: ver,
+						OptionalDependencies: map[string]string{
+							"@x-esbuild/linux-x64":      ver,
+							"@x-esbuild/linux-x64-musl": ver,
+							"@x-esbuild/darwin-arm64":   ver,
+							"@x-esbuild/win32-x64":      ver,
+						},
+						Bin: map[string]string{"x-esbuild": "bin/run.sh"},
+						Files: map[string]string{
+							"bin/run.sh": "#!/bin/sh\nBIN_DIR=$(dirname \"$0\")\nfor f in \"$BIN_DIR\"/../@x-esbuild/*/platform.txt; do cat \"$f\"; done\n",
+						},
+					},
+				},
+			},
+			"@x-esbuild/linux-x64": {
+				DistTags: map[string]string{"latest": ver},
+				Versions: map[string]mockVersionSpec{
+					ver: {
+						Version:             ver,
+						OS:                  []string{"linux"},
+						CPU:                 []string{"x64"},
+						Libc:                []string{"glibc"},
+						OmitLibcInPackument: true,
+						Files:               map[string]string{"platform.txt": "linux-x64-glibc\n"},
+					},
+				},
+			},
+			"@x-esbuild/linux-x64-musl": {
+				DistTags: map[string]string{"latest": ver},
+				Versions: map[string]mockVersionSpec{
+					ver: {
+						Version:             ver,
+						OS:                  []string{"linux"},
+						CPU:                 []string{"x64"},
+						Libc:                []string{"musl"},
+						OmitLibcInPackument: true,
+						Files:               map[string]string{"platform.txt": "linux-x64-musl\n"},
+					},
+				},
+			},
+			"@x-esbuild/darwin-arm64": {
+				DistTags: map[string]string{"latest": ver},
+				Versions: map[string]mockVersionSpec{
+					ver: {
+						Version: ver,
+						OS:      []string{"darwin"},
+						CPU:     []string{"arm64"},
+						Files:   map[string]string{"platform.txt": "darwin-arm64\n"},
+					},
+				},
+			},
+			"@x-esbuild/win32-x64": {
+				DistTags: map[string]string{"latest": ver},
+				Versions: map[string]mockVersionSpec{
+					ver: {
+						Version: ver,
+						OS:      []string{"win32"},
+						CPU:     []string{"x64"},
+						Files:   map[string]string{"platform.txt": "win32-x64\n"},
+					},
+				},
+			},
+		}
+
+		cases := []struct {
+			name       string
+			host       platform.Platform
+			wantPkg    string
+			wantOutput string
+		}{
+			{
+				name:       "linux-x64-glibc",
+				host:       platform.Platform{OS: "linux", CPU: "x64", Libc: "glibc"},
+				wantPkg:    "@x-esbuild/linux-x64",
+				wantOutput: "linux-x64-glibc\n",
+			},
+			{
+				name:       "linux-x64-musl",
+				host:       platform.Platform{OS: "linux", CPU: "x64", Libc: "musl"},
+				wantPkg:    "@x-esbuild/linux-x64-musl",
+				wantOutput: "linux-x64-musl\n",
+			},
+			{
+				name:       "darwin-arm64",
+				host:       platform.Platform{OS: "darwin", CPU: "arm64"},
+				wantPkg:    "@x-esbuild/darwin-arm64",
+				wantOutput: "darwin-arm64\n",
+			},
+			{
+				name:       "win32-x64",
+				host:       platform.Platform{OS: "win32", CPU: "x64"},
+				wantPkg:    "@x-esbuild/win32-x64",
+				wantOutput: "win32-x64\n",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				env := setupRunnerEnv(t, nil, nil, pkgs)
+				env.r.PkgMgr.Platform = tc.host
+
+				workDir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(workDir, ".node-version"), []byte("20.18.0\n"), 0o644); err != nil {
+					t.Fatalf("write .node-version: %v", err)
+				}
+
+				if err := env.r.RunX(context.Background(), workDir, "x-esbuild@"+ver, nil); err != nil {
+					t.Fatalf("RunX(x-esbuild@%s) on %s: %v (stderr=%q)", ver, tc.name, err, env.stderr.String())
+				}
+
+				if got := env.stdout.String(); got != tc.wantOutput {
+					t.Errorf("stdout = %q, want %q", got, tc.wantOutput)
+				}
+				if got := env.reg.tarballHits.Load(); got != 2 {
+					t.Errorf("tarballHits = %d, want 2 (x-esbuild + %s)", got, tc.wantPkg)
+				}
+				if got := env.reg.versionMetaHits.Load(); got == 0 {
+					t.Error("expected FetchVersionMeta hits via runner prefetchedMetaFetcher")
+				}
+				if got := env.reg.tarballDownloadCount("x-esbuild@" + ver); got != 1 {
+					t.Errorf("x-esbuild downloads = %d, want 1", got)
+				}
+				if got := env.reg.tarballDownloadCount(tc.wantPkg + "@" + ver); got != 1 {
+					t.Errorf("%s downloads = %d, want 1", tc.wantPkg, got)
+				}
+				for _, other := range allPlatformPkgs {
+					if other == tc.wantPkg {
+						continue
+					}
+					if got := env.reg.tarballDownloadCount(other + "@" + ver); got != 0 {
+						t.Errorf("unexpected download of non-matching optional package %s (%d times)", other, got)
+					}
+				}
+
+				cacheDir := filepath.Join(env.cfg.XCacheDir(), "x-esbuild@"+ver)
+				if _, err := os.Stat(filepath.Join(cacheDir, ".n1x-ready.v2")); err != nil {
+					t.Errorf("expected .n1x-ready.v2 marker in %s: %v", cacheDir, err)
+				}
+				nm := filepath.Join(cacheDir, "node_modules")
+				if _, err := os.Stat(filepath.Join(nm, filepath.FromSlash(tc.wantPkg), "platform.txt")); err != nil {
+					t.Errorf("expected %s to be linked in cache node_modules: %v", tc.wantPkg, err)
+				}
+				for _, other := range allPlatformPkgs {
+					if other == tc.wantPkg {
+						continue
+					}
+					otherPath := filepath.Join(nm, filepath.FromSlash(other))
+					if _, err := os.Lstat(otherPath); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("expected non-matching optional package %s not to exist, lstat err=%v", otherPath, err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("legacy .n1x-ready marker without .n1x-ready.v2 discards stale env and rebuilds with .n1x-ready.v2", func(t *testing.T) {
+		pkgs := map[string]mockPkgEntry{
+			"legacy-tool": {
+				DistTags: map[string]string{"latest": "1.0.0"},
+				Versions: map[string]mockVersionSpec{
+					"1.0.0": {
+						Version: "1.0.0",
+						OptionalDependencies: map[string]string{
+							"@legacy-tool/linux-x64":    "1.0.0",
+							"@legacy-tool/darwin-arm64": "1.0.0",
+						},
+						Bin: map[string]string{"legacy-tool": "bin/tool.sh"},
+						Files: map[string]string{
+							"bin/tool.sh": "#!/bin/sh\nBIN_DIR=$(dirname \"$0\")\ncat \"$BIN_DIR/../@legacy-tool/linux-x64/marker.txt\"\n",
+						},
+					},
+				},
+			},
+			"@legacy-tool/linux-x64": {
+				DistTags: map[string]string{"latest": "1.0.0"},
+				Versions: map[string]mockVersionSpec{
+					"1.0.0": {
+						Version: "1.0.0",
+						OS:      []string{"linux"},
+						CPU:     []string{"x64"},
+						Libc:    []string{"glibc"},
+						Files:   map[string]string{"marker.txt": "REBUILT-V2-NATIVE\n"},
+					},
+				},
+			},
+			"@legacy-tool/darwin-arm64": {
+				DistTags: map[string]string{"latest": "1.0.0"},
+				Versions: map[string]mockVersionSpec{
+					"1.0.0": {
+						Version: "1.0.0",
+						OS:      []string{"darwin"},
+						CPU:     []string{"arm64"},
+						Files:   map[string]string{"marker.txt": "DARWIN-NATIVE\n"},
+					},
+				},
+			},
+		}
+
+		env := setupRunnerEnv(t, nil, nil, pkgs)
+		env.r.PkgMgr.Platform = platform.Platform{OS: "linux", CPU: "x64", Libc: "glibc"}
+
+		workDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(workDir, ".node-version"), []byte("20.18.0\n"), 0o644); err != nil {
+			t.Fatalf("write .node-version: %v", err)
+		}
+
+		// Plant a legacy v1 n1x cache environment with .n1x-ready (without .n1x-ready.v2).
+		cacheDir := filepath.Join(env.cfg.XCacheDir(), "legacy-tool@1.0.0")
+		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+			t.Fatalf("mkdir legacy cacheDir: %v", err)
+		}
+		legacyMarker := filepath.Join(cacheDir, ".n1x-ready")
+		if err := os.WriteFile(legacyMarker, []byte("1.0.0\n"), 0o644); err != nil {
+			t.Fatalf("write legacy .n1x-ready: %v", err)
+		}
+		staleFile := filepath.Join(cacheDir, "stale-v1-artifact.txt")
+		if err := os.WriteFile(staleFile, []byte("stale\n"), 0o644); err != nil {
+			t.Fatalf("write stale sentinel: %v", err)
+		}
+		writeExecutable(t, filepath.Join(cacheDir, "node_modules", ".bin", "legacy-tool"),
+			"#!/bin/sh\necho STALE-V1-ENV\n")
+
+		// RunX must discard the legacy env, rebuild with optionalDependencies, and write .n1x-ready.v2.
+		if err := env.r.RunX(context.Background(), workDir, "legacy-tool@1.0.0", nil); err != nil {
+			t.Fatalf("RunX(legacy-tool@1.0.0): %v (stderr=%q)", err, env.stderr.String())
+		}
+		if got := env.stdout.String(); got != "REBUILT-V2-NATIVE\n" {
+			t.Fatalf("stdout = %q, want %q", got, "REBUILT-V2-NATIVE\n")
+		}
+		if got := env.reg.tarballHits.Load(); got != 2 {
+			t.Errorf("tarballHits = %d, want 2 (legacy-tool + @legacy-tool/linux-x64)", got)
+		}
+		if got := env.reg.tarballDownloadCount("@legacy-tool/darwin-arm64@1.0.0"); got != 0 {
+			t.Errorf("expected 0 downloads for @legacy-tool/darwin-arm64, got %d", got)
+		}
+		if _, err := os.Lstat(legacyMarker); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected legacy .n1x-ready to be removed after rebuild, lstat err=%v", err)
+		}
+		if _, err := os.Lstat(staleFile); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected stale-v1-artifact.txt to be removed after rebuild, lstat err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(cacheDir, ".n1x-ready.v2")); err != nil {
+			t.Errorf("expected .n1x-ready.v2 marker to exist after rebuild: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(cacheDir, "node_modules", "@legacy-tool", "darwin-arm64")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected non-matching darwin-arm64 not to exist in rebuilt env, lstat err=%v", err)
+		}
+
+		// Subsequent RunX reuses the rebuilt .n1x-ready.v2 cache with zero new tarball downloads.
+		env.stdout.Reset()
+		env.stderr.Reset()
+		if err := env.r.RunX(context.Background(), workDir, "legacy-tool@1.0.0", nil); err != nil {
+			t.Fatalf("second RunX(legacy-tool@1.0.0): %v (stderr=%q)", err, env.stderr.String())
+		}
+		if got := env.stdout.String(); got != "REBUILT-V2-NATIVE\n" {
+			t.Fatalf("second stdout = %q, want %q", got, "REBUILT-V2-NATIVE\n")
+		}
+		if got := env.reg.tarballHits.Load(); got != 2 {
+			t.Errorf("tarballHits after second run = %d, want 2 (cache hit)", got)
 		}
 	})
 }
