@@ -3,7 +3,7 @@
 - **対象フェーズ**: Phase 2（自己アップデート・グローバルパッケージ管理・Node.js アンインストール・旧 `n1 use` 完全廃止・**`optionalDependencies`（`os`/`cpu`/`libc` フィルタ）対応**）
 - **作業ブランチ**: `feat/phase2`（`main` から分岐し `fab3338` の CLI 整理を取り込み済み。全 Wave の隔離 worktree は `feat/phase2` を起点とし、完了後 `feat/phase2` へ統合して `main` 向け PR でマージする）
 - **最終更新日**: 2026-12-14
-- **ステータス**: 機能 1〜3＋`n1 use` 廃止は実装・統合ゲート通過済み（`v0.3.0-beta.1` 公開済み）。**機能 4（`optionalDependencies`, §6）は設計確定（D1〜D6 すべて推奨案で確定。マージ前 E2E テスト方式すり合わせ後に Wave 5 実装着手）**
+- **ステータス**: 機能 1〜3＋`n1 use` 廃止は実装・統合ゲート通過済み（`v0.3.0-beta.1` 公開済み）。**機能 4（`optionalDependencies`, §6）およびマージ前実レジストリ E2E（`.github/workflows/e2e.yml`）の設計確定 — Wave 5 実装中**
 - **前提ドキュメント**: [SPEC.md](./SPEC.md)（Phase 1 MVP）、[CI_CD.md](./CI_CD.md)（GitHub Releases 配布契約）
 
 ---
@@ -361,7 +361,7 @@ func (m *Manager) Uninstall(specs []string, opts UninstallOptions) (*UninstallRe
 
 ## 6. 機能 4: `optionalDependencies`（`os`/`cpu`/`libc` フィルタ）対応
 
-> **ステータス: 設計確定（2026-12-14）**。D1〜D6 すべて推奨案で確定済み。マージ前実レジストリ E2E テスト方式のすり合わせ後、Wave 5（§7）で実装する。
+> **ステータス: 設計確定（2026-12-14）**。D1〜D6 およびマージ前実レジストリ E2E（`.github/workflows/e2e.yml`）方針すべて確定済み。Wave 5（§7）で実装する。
 
 ### 6.1 背景・目的
 
@@ -549,7 +549,12 @@ cpu = ["x64"]
   5. `N1_LIBC=musl n1 add rollup` で `@rollup/rollup-linux-x64-musl` が選択され `-gnu` は入らない（実行はしない）
   6. 生成した `n1.lock` を別ホスト（macOS 等）へ持ち込み `n1 install --frozen-lockfile` が成功し、そのホスト用バイナリが入る（手動確認項目）
   7. v0.2.x で作成済みの `n1.lock`（v1）に対して `n1 install` → 再生成され `tsx` が動作
-- **CI 方針（確定＋詳細調整中）**: 通常の PR CI（`.github/workflows/ci.yml`）はモックテストを維持して速度・安定性を優先する。あわせて**マージ前に必ず実レジストリ E2E テスト（`tsx` / `esbuild` / `vite` / `biome` 等）を実行・検証する運用方式**を詳細設計する。
+- **マージ前実レジストリ E2E CI（`.github/workflows/e2e.yml`、確定）**:
+  - **通常 PR CI（`ci.yml`）**: モックテストを維持して速度・安定性を優先。
+  - **E2E トリガー**: `pull_request`（`opened`, `synchronize`, `reopened`, `ready_for_review`、対象 `main`）で **Draft PR はスキップ**（`if: github.event_name != 'pull_request' || github.event.pull_request.draft == false`）＋ `workflow_dispatch`（手動実行可）。
+  - **ジョブ構成（フル実機 3 OS）**:
+    1. **`e2e-linux` (`ubuntu-latest`)**: `n1` ビルド → `n1 setup --no-modify-path` → `n1 node use -g 22` → プロジェクト内 `n1 add tsx` → `n1x tsx a.ts` ＆ `./node_modules/.bin/tsx a.ts` 実行（`"ok"`）＋ `node_modules/@esbuild` が `linux-x64` のみ検証 → **`package.json` + `n1.lock` を artifact アップロード** → プロジェクト外 `n1 add -g tsx` → `tsx a.ts` → `n1 list -g` → `n1 remove -g tsx` → `N1_LIBC=musl n1 add rollup`（`rollup-linux-x64-musl` のみ選択、`-gnu` 不在検証）→ `n1 add vite` (`n1x vite --version`) & `n1 add -D @biomejs/biome` (`n1x biome --version`)
+    2. **`e2e-cross-platform` (`needs: [e2e-linux]`, matrix: `macos-latest`, `windows-latest`)**: `n1` ビルド → `n1 setup --no-modify-path` → `n1 node use -g 22` → Linux 生成の `package.json` + `n1.lock` をダウンロードして **`n1 install --frozen-lockfile`** 実行 → `n1x tsx a.ts`（`"ok"`）＋ `node_modules/@esbuild` に自 OS/CPU パッケージのみ（`darwin-arm64` / `win32-x64`）存在し `linux-x64` 不在を検証 → プロジェクト外 `n1 add -g tsx` → `tsx a.ts` → `n1 remove -g tsx` を検証。
 
 ### 6.13 リリース計画
 
@@ -593,7 +598,7 @@ cpu = ["x64"]
 - `docker build -t n1-test .` で `n1-test` イメージを最新状態へ再ビルド（[RULE.md §4](../RULE.md) 準拠）＋ Docker 実環境疎通確認（`n1 add -g typescript` → `tsc --version`、`n1 list -g`、`n1 remove -g typescript`、`n1 node uninstall`、`n1 upgrade` 実 GitHub Releases `v0.1.0` 疎通、旧 `n1 use` エラー確認）
 - `README.md` / `README_JA.md` / `.agent/docs/SPEC.md` / `.agent/TASKS.md` / `.agent/MEMORY.md` 同期
 
-### Wave 5（機能 4: `optionalDependencies`。**D1〜D6 確定済み・マージ前 E2E テスト方式すり合わせ後に着手**）
+### Wave 5（機能 4: `optionalDependencies`＋`.github/workflows/e2e.yml`）
 
 [coding-workflow.md](./coding-workflow.md) に基づき、ファイル境界が衝突しないよう事前にインターフェース（§6.5〜§6.9 の型・関数シグネチャ）を固定してから並列実装する。作業ブランチは引き続き `feat/phase2`（隔離 worktree は `feat/phase2` 起点）。
 
@@ -624,5 +629,6 @@ cpu = ["x64"]
 
 - `go vet ./...`、`govulncheck ./...`、`go test -count=1 -cover ./...`、6 ターゲットクロスコンパイル
 - `docker build -t n1-test .` 再ビルド＋ §6.12 の実機 E2E（`tsx` / `vite` / `biome`・musl 選択・v1 移行）
+- `.github/workflows/e2e.yml` の追加（Ready PR 自動実行＋`workflow_dispatch`、Linux 生成 `n1.lock` の macOS/Windows `--frozen-lockfile` クロス互換＋`tsx`/`vite`/`biome`/`musl` 検証）
 - `README.md` / `README_JA.md`（制限事項から `optionalDependencies` を削除、`N1_LIBC` を環境変数表へ追加、`n1.lock` v2 の説明）/ `.agent/docs/SPEC.md` / `.agent/TASKS.md` / `.agent/MEMORY.md` 同期
 - リリース手順（プレリリース有無・正式タグ等）は実装・マージ前検証完了後にユーザーと確定する

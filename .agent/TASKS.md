@@ -13,12 +13,15 @@
   - 再開ポイント: <中断時に次に行うべき具体的な1手>
 -->
 
-- [ ] **Phase 2 追加仕様: `optionalDependencies`（`os`/`cpu`/`libc` フィルタ）**（フェーズ: 設計確定・マージ前 E2E テスト方式すり合わせ中 / ブランチ: `feat/phase2`）
+- [ ] **Phase 2 追加仕様: `optionalDependencies`（`os`/`cpu`/`libc` フィルタ）＋マージ前実レジストリ E2E**（フェーズ: Wave 5a 実装開始 / ブランチ: `feat/phase2` / worktree: `/home/kota/dev/.n1-wt-wave5/{platform,regproj,reslock}`）
   - [x] 事前調査（実 npm レジストリで `esbuild` / `@esbuild/linux-x64` / `@rollup/rollup-linux-x64-{gnu,musl}` のメタデータ検証、`n1` の `store` が実行ビットを保持することを確認）
-  - [x] `.agent/docs/SPEC_PHASE2.md` §6・Wave 5 策定、D1〜D6 すべて推奨案で確定（PR CI モック維持、リリース順は実装後に決定）＆仕様書コミット・プッシュ
-  - [ ] マージ前実レジストリ E2E テスト方式の詳細すり合わせ
-  - [ ] Wave 5 実装（`platform` → `registry`/`project` → `resolver`/`lockfile` → `pkgmgr`/`runner`/`globalpkg`/`cli` 統合 → 独立テスト → Docker & マージ前 E2E 検証）
-  - 再開ポイント: マージ前 E2E テスト方式の合意後、`/swarm` で Wave 5a（`platform`・`registry`+`project`・`resolver`+`lockfile` 並列）から着手する
+  - [x] `.agent/docs/SPEC_PHASE2.md` §6・Wave 5 策定、D1〜D6 すべて推奨案で確定（PR CI モック維持、リリース順は実装後に決定）＆仕様書コミット・プッシュ（`43c473f`）
+  - [x] マージ前実レジストリ E2E テスト方式確定（`.github/workflows/e2e.yml`: Ready PR 自動実行＋`workflow_dispatch`、3 OS フル実機＋Linux 生成 `n1.lock` の macOS/Windows `--frozen-lockfile` クロス互換検証）
+  - [ ] Wave 5a: コア並列実装（`platform`, `registry`+`project`, `resolver`+`lockfile`）＋1対1レビュー
+  - [ ] Wave 5b: 統合実装（`pkgmgr`, `runner`, `globalpkg`, `cli`）＋1対1レビュー
+  - [ ] Wave 5c: 独立テスト作成・実行（全パッケージ）＋`.github/workflows/e2e.yml`＆ドキュメント同期
+  - [ ] Wave 5d: 統合ゲート（`go vet` / `govulncheck` / 全 `go test` / 6 ターゲットビルド / `docker build -t n1-test .` 再ビルド＆実機 E2E）
+  - 再開ポイント: Wave 5a（`platform`, `regproj`, `reslock`）のレビュー通過・`feat/phase2` 統合後、Wave 5b へ進む
 
 ## 未着手 (Todo)
 
