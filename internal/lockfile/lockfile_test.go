@@ -33,7 +33,7 @@ func TestPackageKey(t *testing.T) {
 
 func TestMarshalDeterminismAndRoundTrip(t *testing.T) {
 	// Construct two logically identical lockfiles with different ordering,
-	// empty vs nil maps, and LockfileVersion 0 vs 1.
+	// empty vs nil maps, and LockfileVersion 0 vs CurrentVersion.
 	lf1 := &lockfile.Lockfile{
 		LockfileVersion: 0, // Marshal should encode as CurrentVersion without mutating input.
 		Root: lockfile.Root{
@@ -314,30 +314,50 @@ func TestMarshalErrorsAndEmpty(t *testing.T) {
 	}
 }
 
+func TestCurrentVersionIsV2(t *testing.T) {
+	if lockfile.CurrentVersion != 2 {
+		t.Fatalf("CurrentVersion = %d, want 2", lockfile.CurrentVersion)
+	}
+	var nilVerErr *lockfile.VersionError
+	if got := nilVerErr.Error(); got != lockfile.ErrUnsupportedVersion.Error() {
+		t.Errorf("(*VersionError)(nil).Error() = %q, want %q", got, lockfile.ErrUnsupportedVersion.Error())
+	}
+}
+
 func TestUnmarshalErrors(t *testing.T) {
 	tests := []struct {
 		name            string
 		input           string
 		wantUnsupported bool
+		wantGotVersion  int
 	}{
 		{
 			name:            "missing lockfile_version",
 			input:           "[root]\nname = \"app\"\n",
 			wantUnsupported: true,
+			wantGotVersion:  0,
 		},
 		{
-			name:            "future lockfile_version 2",
-			input:           "lockfile_version = 2\n[root]\nname = \"app\"\n",
+			name:            "legacy lockfile_version 1",
+			input:           "lockfile_version = 1\n\n[root]\nname = \"app\"\n\n[root.dependencies]\nlodash = \"^4.17.21\"\n\n[root.resolved]\nlodash = \"4.17.21\"\n\n[[packages]]\nname = \"lodash\"\nversion = \"4.17.21\"\nresolved = \"https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz\"\nintegrity = \"sha512-abc\"\n",
 			wantUnsupported: true,
+			wantGotVersion:  1,
+		},
+		{
+			name:            "future lockfile_version 3",
+			input:           "lockfile_version = 3\n[root]\nname = \"app\"\n",
+			wantUnsupported: true,
+			wantGotVersion:  3,
 		},
 		{
 			name:            "negative lockfile_version",
 			input:           "lockfile_version = -1\n[root]\nname = \"app\"\n",
 			wantUnsupported: true,
+			wantGotVersion:  -1,
 		},
 		{
 			name:            "malformed TOML",
-			input:           "lockfile_version = 1\n[[packages\nname = \"broken\"\n",
+			input:           "lockfile_version = 2\n[[packages\nname = \"broken\"\n",
 			wantUnsupported: false,
 		},
 	}
@@ -351,6 +371,17 @@ func TestUnmarshalErrors(t *testing.T) {
 			isUnsupported := errors.Is(err, lockfile.ErrUnsupportedVersion)
 			if isUnsupported != tc.wantUnsupported {
 				t.Errorf("errors.Is(err, ErrUnsupportedVersion) = %v, want %v (err: %v)", isUnsupported, tc.wantUnsupported, err)
+			}
+			var verErr *lockfile.VersionError
+			isVerErr := errors.As(err, &verErr)
+			if isVerErr != tc.wantUnsupported {
+				t.Fatalf("errors.As(err, &verErr) = %v, want %v (err: %v)", isVerErr, tc.wantUnsupported, err)
+			}
+			if tc.wantUnsupported {
+				if verErr.Got != tc.wantGotVersion || verErr.Want != lockfile.CurrentVersion {
+					t.Errorf("VersionError = {Got: %d, Want: %d}, want {Got: %d, Want: %d}",
+						verErr.Got, verErr.Want, tc.wantGotVersion, lockfile.CurrentVersion)
+				}
 			}
 		})
 	}
@@ -455,6 +486,31 @@ func TestReadWriteAtomicAndErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("v1 lockfile returns ErrUnsupportedVersion and VersionError{1,2}", func(t *testing.T) {
+		dir := t.TempDir()
+		content := "lockfile_version = 1\n[root]\nname = \"legacy-app\"\n"
+		if err := os.WriteFile(filepath.Join(dir, lockfile.LockfileName), []byte(content), 0o644); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+		_, err := lockfile.Read(dir)
+		if err == nil {
+			t.Fatalf("Read expected error for v1 lockfile, got nil")
+		}
+		if !errors.Is(err, lockfile.ErrUnsupportedVersion) {
+			t.Errorf("Read error = %v, want wrapped ErrUnsupportedVersion", err)
+		}
+		var verErr *lockfile.VersionError
+		if !errors.As(err, &verErr) {
+			t.Fatalf("Read error = %v, want wrapped *VersionError", err)
+		}
+		if verErr.Got != 1 || verErr.Want != 2 {
+			t.Errorf("VersionError = {Got: %d, Want: %d}, want {Got: 1, Want: 2}", verErr.Got, verErr.Want)
+		}
+		if !strings.Contains(verErr.Error(), "got 1, want 2") {
+			t.Errorf("VersionError.Error() = %q, want substring %q", verErr.Error(), "got 1, want 2")
+		}
+	})
+
 	t.Run("unsupported version wraps ErrUnsupportedVersion", func(t *testing.T) {
 		dir := t.TempDir()
 		content := "lockfile_version = 99\n[root]\nname = \"app\"\n"
@@ -468,11 +524,15 @@ func TestReadWriteAtomicAndErrors(t *testing.T) {
 		if !errors.Is(err, lockfile.ErrUnsupportedVersion) {
 			t.Errorf("Read error = %v, want wrapped ErrUnsupportedVersion", err)
 		}
+		var verErr *lockfile.VersionError
+		if !errors.As(err, &verErr) || verErr.Got != 99 || verErr.Want != 2 {
+			t.Errorf("VersionError = %+v, want {Got: 99, Want: 2}", verErr)
+		}
 	})
 
 	t.Run("malformed TOML returns error", func(t *testing.T) {
 		dir := t.TempDir()
-		content := "lockfile_version = 1\n[root\nname = \"bad\"\n"
+		content := "lockfile_version = 2\n[root\nname = \"bad\"\n"
 		if err := os.WriteFile(filepath.Join(dir, lockfile.LockfileName), []byte(content), 0o644); err != nil {
 			t.Fatalf("WriteFile failed: %v", err)
 		}
@@ -499,7 +559,7 @@ func TestReadWriteAtomicAndErrors(t *testing.T) {
 		}
 
 		missingDir := filepath.Join(dir, "does-not-exist")
-		if err := lockfile.Write(missingDir, &lockfile.Lockfile{LockfileVersion: 1}); err == nil {
+		if err := lockfile.Write(missingDir, &lockfile.Lockfile{LockfileVersion: lockfile.CurrentVersion}); err == nil {
 			t.Errorf("Write to non-existent dir expected error, got nil")
 		}
 	})
@@ -699,10 +759,20 @@ func TestMatchesManifest(t *testing.T) {
 			want:     false,
 		},
 		{
-			name: "wrong lockfile version rejected",
+			name: "legacy lockfile version 1 rejected",
 			lf: func() *lockfile.Lockfile {
 				lf := baseLockfile()
-				lf.LockfileVersion = 2
+				lf.LockfileVersion = 1
+				return lf
+			},
+			manifest: baseManifest,
+			want:     false,
+		},
+		{
+			name: "future lockfile version 3 rejected",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				lf.LockfileVersion = 3
 				return lf
 			},
 			manifest: baseManifest,
@@ -843,6 +913,498 @@ func TestMatchesManifest(t *testing.T) {
 			lf: func() *lockfile.Lockfile {
 				lf := baseLockfile()
 				lf.Packages[1].Dependencies["accepts"] = ""
+				return lf
+			},
+			manifest: baseManifest,
+			want:     false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.lf().MatchesManifest(tc.manifest())
+			if got != tc.want {
+				t.Errorf("MatchesManifest() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestV2FieldsRoundTripOmissionAndDeterminism(t *testing.T) {
+	t.Run("TOML round-trip and disk Write/Read with all v2 fields", func(t *testing.T) {
+		lf := &lockfile.Lockfile{
+			LockfileVersion: lockfile.CurrentVersion,
+			Root: lockfile.Root{
+				Name: "esbuild-app",
+				Dependencies: map[string]string{
+					"esbuild": "^0.28.0",
+				},
+				OptionalDependencies: map[string]string{
+					"fsevents": "^2.3.3",
+				},
+				Resolved: map[string]string{
+					"esbuild":  "0.28.2",
+					"fsevents": "2.3.3",
+				},
+			},
+			Packages: []lockfile.Package{
+				{
+					Name:      "@esbuild/darwin-arm64",
+					Version:   "0.28.2",
+					Resolved:  "https://registry.npmjs.org/@esbuild/darwin-arm64/-/darwin-arm64-0.28.2.tgz",
+					Integrity: "sha512-darwin-arm64",
+					Optional:  true,
+					OS:        []string{"darwin"},
+					CPU:       []string{"arm64"},
+				},
+				{
+					Name:      "@esbuild/linux-x64",
+					Version:   "0.28.2",
+					Resolved:  "https://registry.npmjs.org/@esbuild/linux-x64/-/linux-x64-0.28.2.tgz",
+					Integrity: "sha512-linux-x64",
+					Optional:  true,
+					OS:        []string{"linux"},
+					CPU:       []string{"x64"},
+					Libc:      []string{"glibc"},
+				},
+				{
+					Name:      "esbuild",
+					Version:   "0.28.2",
+					Resolved:  "https://registry.npmjs.org/esbuild/-/esbuild-0.28.2.tgz",
+					Integrity: "sha512-esbuild",
+					Bin:       map[string]string{"esbuild": "bin/esbuild"},
+					OptionalDependencies: map[string]string{
+						"@esbuild/darwin-arm64": "0.28.2",
+						"@esbuild/linux-x64":    "0.28.2",
+					},
+				},
+				{
+					Name:      "fsevents",
+					Version:   "2.3.3",
+					Resolved:  "https://registry.npmjs.org/fsevents/-/fsevents-2.3.3.tgz",
+					Integrity: "sha512-fsevents",
+					Optional:  true,
+					OS:        []string{"darwin"},
+				},
+			},
+		}
+
+		data, err := lockfile.Marshal(lf)
+		if err != nil {
+			t.Fatalf("Marshal failed: %v", err)
+		}
+		tomlStr := string(data)
+		for _, wantSubstr := range []string{
+			"lockfile_version = 2",
+			"[root.optional_dependencies]",
+			"fsevents = '^2.3.3'",
+			"optional = true",
+			"os = ['linux']",
+			"cpu = ['x64']",
+			"libc = ['glibc']",
+			"[packages.optional_dependencies]",
+		} {
+			// go-toml may use single or double quotes; check normalized quote form.
+			altSubstr := strings.ReplaceAll(wantSubstr, "'", "\"")
+			if !strings.Contains(tomlStr, wantSubstr) && !strings.Contains(tomlStr, altSubstr) {
+				t.Errorf("marshaled TOML missing %q (or %q):\n%s", wantSubstr, altSubstr, tomlStr)
+			}
+		}
+
+		parsed, err := lockfile.Unmarshal(data)
+		if err != nil {
+			t.Fatalf("Unmarshal failed: %v", err)
+		}
+		if !reflect.DeepEqual(parsed, lf) {
+			t.Fatalf("round-trip mismatch:\ngot:  %#v\nwant: %#v", parsed, lf)
+		}
+
+		dir := t.TempDir()
+		if err := lockfile.Write(dir, lf); err != nil {
+			t.Fatalf("Write failed: %v", err)
+		}
+		fromDisk, err := lockfile.Read(dir)
+		if err != nil {
+			t.Fatalf("Read failed: %v", err)
+		}
+		if !reflect.DeepEqual(fromDisk, lf) {
+			t.Fatalf("Write/Read round-trip mismatch:\ngot:  %#v\nwant: %#v", fromDisk, lf)
+		}
+	})
+
+	t.Run("omits empty v2 fields in TOML", func(t *testing.T) {
+		lf := &lockfile.Lockfile{
+			LockfileVersion: lockfile.CurrentVersion,
+			Root: lockfile.Root{
+				Name:                 "minimal",
+				Dependencies:         map[string]string{"ms": "^2.1.3"},
+				OptionalDependencies: map[string]string{},
+				Resolved:             map[string]string{"ms": "2.1.3"},
+			},
+			Packages: []lockfile.Package{
+				{
+					Name:                 "ms",
+					Version:              "2.1.3",
+					Resolved:             "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+					Integrity:            "sha512-ms",
+					Optional:             false,
+					OS:                   []string{"", "   "},
+					CPU:                  []string{},
+					Libc:                 nil,
+					OptionalDependencies: map[string]string{},
+				},
+			},
+		}
+
+		data, err := lockfile.Marshal(lf)
+		if err != nil {
+			t.Fatalf("Marshal failed: %v", err)
+		}
+		tomlStr := string(data)
+		for _, forbidden := range []string{
+			"optional_dependencies",
+			"optional =",
+			"os =",
+			"cpu =",
+			"libc =",
+		} {
+			if strings.Contains(tomlStr, forbidden) {
+				t.Errorf("marshaled TOML unexpectedly contains %q:\n%s", forbidden, tomlStr)
+			}
+		}
+
+		parsed, err := lockfile.Unmarshal(data)
+		if err != nil {
+			t.Fatalf("Unmarshal failed: %v", err)
+		}
+		if parsed.Root.OptionalDependencies != nil {
+			t.Errorf("parsed.Root.OptionalDependencies = %v, want nil", parsed.Root.OptionalDependencies)
+		}
+		p := parsed.Packages[0]
+		if p.Optional || p.OS != nil || p.CPU != nil || p.Libc != nil || p.OptionalDependencies != nil {
+			t.Errorf("parsed empty package v2 fields not zeroed: %+v", p)
+		}
+	})
+
+	t.Run("Normalize sorts dedupes OS CPU Libc and Marshal preserves input", func(t *testing.T) {
+		origOS := []string{"win32", " linux ", "darwin", "linux", "", "  "}
+		origCPU := []string{"x64", "arm64", " x64 ", ""}
+		origLibc := []string{"musl", "glibc", "musl", " "}
+
+		lfRaw := &lockfile.Lockfile{
+			LockfileVersion: 0,
+			Root: lockfile.Root{
+				Name:                 "norm-app",
+				OptionalDependencies: map[string]string{"b": "^2.0.0", "a": "^1.0.0"},
+				Resolved:             map[string]string{"a": "1.0.0", "b": "2.0.0"},
+			},
+			Packages: []lockfile.Package{
+				{
+					Name:                 "b",
+					Version:              "2.0.0",
+					Resolved:             "https://registry.example.test/b-2.0.0.tgz",
+					Optional:             true,
+					OS:                   origOS,
+					CPU:                  origCPU,
+					Libc:                 origLibc,
+					OptionalDependencies: map[string]string{},
+				},
+				{
+					Name:                 "a",
+					Version:              "1.0.0",
+					Resolved:             "https://registry.example.test/a-1.0.0.tgz",
+					OS:                   []string{" ", ""},
+					OptionalDependencies: map[string]string{"b": "2.0.0"},
+				},
+			},
+		}
+
+		lfCanonical := &lockfile.Lockfile{
+			LockfileVersion: lockfile.CurrentVersion,
+			Root: lockfile.Root{
+				Name:                 "norm-app",
+				OptionalDependencies: map[string]string{"a": "^1.0.0", "b": "^2.0.0"},
+				Resolved:             map[string]string{"a": "1.0.0", "b": "2.0.0"},
+			},
+			Packages: []lockfile.Package{
+				{
+					Name:                 "a",
+					Version:              "1.0.0",
+					Resolved:             "https://registry.example.test/a-1.0.0.tgz",
+					OptionalDependencies: map[string]string{"b": "2.0.0"},
+				},
+				{
+					Name:     "b",
+					Version:  "2.0.0",
+					Resolved: "https://registry.example.test/b-2.0.0.tgz",
+					Optional: true,
+					OS:       []string{"darwin", "linux", "win32"},
+					CPU:      []string{"arm64", "x64"},
+					Libc:     []string{"glibc", "musl"},
+				},
+			},
+		}
+
+		bRaw, err := lockfile.Marshal(lfRaw)
+		if err != nil {
+			t.Fatalf("Marshal(lfRaw) failed: %v", err)
+		}
+		bCanonical, err := lockfile.Marshal(lfCanonical)
+		if err != nil {
+			t.Fatalf("Marshal(lfCanonical) failed: %v", err)
+		}
+		if !bytes.Equal(bRaw, bCanonical) {
+			t.Fatalf("Marshal outputs differ:\n--- raw ---\n%s\n--- canonical ---\n%s", bRaw, bCanonical)
+		}
+
+		// Verify Marshal did NOT mutate lfRaw's slices or maps.
+		if !reflect.DeepEqual(lfRaw.Packages[0].OS, []string{"win32", " linux ", "darwin", "linux", "", "  "}) {
+			t.Errorf("Marshal mutated input OS slice: got %v", lfRaw.Packages[0].OS)
+		}
+		if !reflect.DeepEqual(lfRaw.Packages[0].CPU, []string{"x64", "arm64", " x64 ", ""}) {
+			t.Errorf("Marshal mutated input CPU slice: got %v", lfRaw.Packages[0].CPU)
+		}
+		if !reflect.DeepEqual(lfRaw.Packages[0].Libc, []string{"musl", "glibc", "musl", " "}) {
+			t.Errorf("Marshal mutated input Libc slice: got %v", lfRaw.Packages[0].Libc)
+		}
+		if lfRaw.Packages[0].OptionalDependencies == nil {
+			t.Errorf("Marshal mutated input OptionalDependencies from empty map to nil")
+		}
+
+		// Now call Normalize() in-place and inspect exact values.
+		lfRaw.Normalize()
+		if lfRaw.LockfileVersion != lockfile.CurrentVersion {
+			t.Errorf("Normalize LockfileVersion = %d, want %d", lfRaw.LockfileVersion, lockfile.CurrentVersion)
+		}
+		if lfRaw.Packages[0].Name != "a" || lfRaw.Packages[0].OS != nil {
+			t.Errorf("Packages[0] after Normalize = %+v, want a with nil OS", lfRaw.Packages[0])
+		}
+		pkgB := lfRaw.Packages[1]
+		if !reflect.DeepEqual(pkgB.OS, []string{"darwin", "linux", "win32"}) {
+			t.Errorf("pkgB.OS = %v, want [darwin linux win32]", pkgB.OS)
+		}
+		if !reflect.DeepEqual(pkgB.CPU, []string{"arm64", "x64"}) {
+			t.Errorf("pkgB.CPU = %v, want [arm64 x64]", pkgB.CPU)
+		}
+		if !reflect.DeepEqual(pkgB.Libc, []string{"glibc", "musl"}) {
+			t.Errorf("pkgB.Libc = %v, want [glibc musl]", pkgB.Libc)
+		}
+		if pkgB.OptionalDependencies != nil {
+			t.Errorf("pkgB.OptionalDependencies = %v, want nil", pkgB.OptionalDependencies)
+		}
+	})
+}
+
+func TestMatchesManifestOptionalDependencies(t *testing.T) {
+	baseManifest := func() *project.PackageJSON {
+		return &project.PackageJSON{
+			Name: "opt-app",
+			Dependencies: map[string]string{
+				"esbuild": "^0.28.0",
+			},
+			OptionalDependencies: map[string]string{
+				"fsevents": "^2.3.3",
+			},
+		}
+	}
+
+	baseLockfile := func() *lockfile.Lockfile {
+		return &lockfile.Lockfile{
+			LockfileVersion: lockfile.CurrentVersion,
+			Root: lockfile.Root{
+				Name: "opt-app",
+				Dependencies: map[string]string{
+					"esbuild": "^0.28.0",
+				},
+				OptionalDependencies: map[string]string{
+					"fsevents": "^2.3.3",
+				},
+				Resolved: map[string]string{
+					"esbuild":  "0.28.2",
+					"fsevents": "2.3.3",
+				},
+			},
+			Packages: []lockfile.Package{
+				{
+					Name:     "@esbuild/linux-x64",
+					Version:  "0.28.2",
+					Resolved: "https://registry.npmjs.org/@esbuild/linux-x64/-/linux-x64-0.28.2.tgz",
+					Optional: true,
+					OS:       []string{"linux"},
+					CPU:      []string{"x64"},
+				},
+				{
+					Name:     "esbuild",
+					Version:  "0.28.2",
+					Resolved: "https://registry.npmjs.org/esbuild/-/esbuild-0.28.2.tgz",
+					OptionalDependencies: map[string]string{
+						"@esbuild/linux-x64": "0.28.2",
+					},
+				},
+				{
+					Name:     "fsevents",
+					Version:  "2.3.3",
+					Resolved: "https://registry.npmjs.org/fsevents/-/fsevents-2.3.3.tgz",
+					Optional: true,
+					OS:       []string{"darwin"},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name     string
+		lf       func() *lockfile.Lockfile
+		manifest func() *project.PackageJSON
+		want     bool
+	}{
+		{
+			name:     "exact match with root and transitive optionalDependencies",
+			lf:       baseLockfile,
+			manifest: baseManifest,
+			want:     true,
+		},
+		{
+			name: "nil vs empty optionalDependencies treated equal",
+			lf: func() *lockfile.Lockfile {
+				return &lockfile.Lockfile{
+					LockfileVersion: lockfile.CurrentVersion,
+					Root: lockfile.Root{
+						OptionalDependencies: map[string]string{},
+					},
+				}
+			},
+			manifest: func() *project.PackageJSON {
+				return &project.PackageJSON{}
+			},
+			want: true,
+		},
+		{
+			name: "added optionalDependency in manifest rejected",
+			lf:   baseLockfile,
+			manifest: func() *project.PackageJSON {
+				m := baseManifest()
+				m.OptionalDependencies["extra-opt"] = "^1.0.0"
+				return m
+			},
+			want: false,
+		},
+		{
+			name: "removed optionalDependency in manifest rejected",
+			lf:   baseLockfile,
+			manifest: func() *project.PackageJSON {
+				m := baseManifest()
+				delete(m.OptionalDependencies, "fsevents")
+				return m
+			},
+			want: false,
+		},
+		{
+			name: "changed optionalDependency range in manifest rejected",
+			lf:   baseLockfile,
+			manifest: func() *project.PackageJSON {
+				m := baseManifest()
+				m.OptionalDependencies["fsevents"] = "^2.4.0"
+				return m
+			},
+			want: false,
+		},
+		{
+			name: "skipped root optional absent from Root.Resolved is valid",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				delete(lf.Root.Resolved, "fsevents")
+				// Drop fsevents package as well since it was skipped during resolution.
+				lf.Packages = lf.Packages[:2]
+				return lf
+			},
+			manifest: baseManifest,
+			want:     true,
+		},
+		{
+			name: "skipped root optional also listed in dependencies is valid (optional wins)",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				lf.Root.Dependencies["fsevents"] = "^2.0.0"
+				delete(lf.Root.Resolved, "fsevents")
+				lf.Packages = lf.Packages[:2]
+				return lf
+			},
+			manifest: func() *project.PackageJSON {
+				m := baseManifest()
+				m.Dependencies["fsevents"] = "^2.0.0"
+				return m
+			},
+			want: true,
+		},
+		{
+			name: "skipped root optional also listed in devDependencies is valid (optional wins)",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				lf.Root.DevDependencies = map[string]string{"fsevents": "^2.0.0"}
+				delete(lf.Root.Resolved, "fsevents")
+				lf.Packages = lf.Packages[:2]
+				return lf
+			},
+			manifest: func() *project.PackageJSON {
+				m := baseManifest()
+				m.DevDependencies = map[string]string{"fsevents": "^2.0.0"}
+				return m
+			},
+			want: true,
+		},
+		{
+			name: "resolved root optional with empty version rejected",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				lf.Root.Resolved["fsevents"] = ""
+				return lf
+			},
+			manifest: baseManifest,
+			want:     false,
+		},
+		{
+			name: "resolved root optional missing from Packages rejected",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				// Keep fsevents in Root.Resolved, but drop it from Packages.
+				lf.Packages = lf.Packages[:2]
+				return lf
+			},
+			manifest: baseManifest,
+			want:     false,
+		},
+		{
+			name: "stray key in Root.Resolved rejected",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				lf.Root.Resolved["stray-pkg"] = "1.0.0"
+				lf.Packages = append(lf.Packages, lockfile.Package{
+					Name:     "stray-pkg",
+					Version:  "1.0.0",
+					Resolved: "https://registry.npmjs.org/stray-pkg/-/stray-pkg-1.0.0.tgz",
+				})
+				return lf
+			},
+			manifest: baseManifest,
+			want:     false,
+		},
+		{
+			name: "missing transitive optionalDependency package in Packages rejected",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				// Drop @esbuild/linux-x64 while esbuild.OptionalDependencies still references it.
+				lf.Packages = lf.Packages[1:]
+				return lf
+			},
+			manifest: baseManifest,
+			want:     false,
+		},
+		{
+			name: "empty transitive optionalDependency version rejected",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				lf.Packages[1].OptionalDependencies["@esbuild/linux-x64"] = ""
 				return lf
 			},
 			manifest: baseManifest,
