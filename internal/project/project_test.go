@@ -838,3 +838,472 @@ func ensureNoAncestorPackageJSON(t *testing.T, dir string) {
 		cur = parent
 	}
 }
+
+func TestPackageJSONOptionalDependencies(t *testing.T) {
+	t.Run("reads and writes optionalDependencies without placing it in Extra", func(t *testing.T) {
+		dir := t.TempDir()
+		raw := `{
+  "name": "opt-app",
+  "version": "1.0.0",
+  "dependencies": {
+    "esbuild": "^0.28.2"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  },
+  "optionalDependencies": {
+    "fsevents": "^2.3.3",
+    "@esbuild/linux-x64": "0.28.2"
+  }
+}
+`
+		writeFile(t, filepath.Join(dir, project.PackageJSONFile), raw)
+
+		got, err := project.ReadPackageJSON(dir)
+		if err != nil {
+			t.Fatalf("ReadPackageJSON failed: %v", err)
+		}
+		wantOpt := map[string]string{
+			"fsevents":           "^2.3.3",
+			"@esbuild/linux-x64": "0.28.2",
+		}
+		if !reflect.DeepEqual(got.OptionalDependencies, wantOpt) {
+			t.Fatalf("OptionalDependencies = %#v, want %#v", got.OptionalDependencies, wantOpt)
+		}
+		if _, exists := got.Extra["optionalDependencies"]; exists {
+			t.Errorf("optionalDependencies must not appear in Extra: %#v", got.Extra)
+		}
+
+		// Modify optionalDependencies, write back, and re-read.
+		got.OptionalDependencies["@rollup/rollup-linux-x64-musl"] = "4.70.2"
+		delete(got.OptionalDependencies, "fsevents")
+		if err := project.WritePackageJSON(dir, got); err != nil {
+			t.Fatalf("WritePackageJSON failed: %v", err)
+		}
+
+		after, err := project.ReadPackageJSON(dir)
+		if err != nil {
+			t.Fatalf("ReadPackageJSON after write failed: %v", err)
+		}
+		wantAfter := map[string]string{
+			"@esbuild/linux-x64":            "0.28.2",
+			"@rollup/rollup-linux-x64-musl": "4.70.2",
+		}
+		if !reflect.DeepEqual(after.OptionalDependencies, wantAfter) {
+			t.Fatalf("OptionalDependencies after round-trip = %#v, want %#v", after.OptionalDependencies, wantAfter)
+		}
+		if after.Extra != nil {
+			t.Errorf("expected nil Extra, got %#v", after.Extra)
+		}
+	})
+
+	t.Run("omits optionalDependencies when nil or empty", func(t *testing.T) {
+		dir := t.TempDir()
+		pkg := &project.PackageJSON{
+			Name:                 "no-opt",
+			Version:              "1.0.0",
+			OptionalDependencies: map[string]string{},
+		}
+		if err := project.WritePackageJSON(dir, pkg); err != nil {
+			t.Fatalf("WritePackageJSON failed: %v", err)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, project.PackageJSONFile))
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		if strings.Contains(string(data), "optionalDependencies") {
+			t.Errorf("expected empty optionalDependencies to be omitted, got:\n%s", string(data))
+		}
+	})
+
+	t.Run("rejects invalid optionalDependencies type", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, project.PackageJSONFile), `{"name":"bad","optionalDependencies":["fsevents"]}`)
+		if _, err := project.ReadPackageJSON(dir); err == nil {
+			t.Fatalf("expected error for array optionalDependencies, got nil")
+		}
+	})
+}
+
+func TestPackageJSONRoundTripPreservesExtraKeys(t *testing.T) {
+	dir := t.TempDir()
+	original := `{
+  "name": "preserve-pkg",
+  "version": "1.2.3",
+  "description": "Preserve unknown fields",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.cjs"
+    },
+    "./subpath": ["./dist/sub-a.js", "./dist/sub-b.js"]
+  },
+  "peerDependencies": {
+    "react": ">=18 <22",
+    "typescript": ">=5.0.0"
+  },
+  "files": ["dist", "README.md", "LICENSE"],
+  "license": "MPL-2.0",
+  "keywords": ["node", "cli", "package-manager"],
+  "customBool": false,
+  "customNum": 42,
+  "customNull": null,
+  "customNested": {
+    "flag": true,
+    "range": ">=18 <22 && !=20.0.0"
+  },
+  "dependencies": {
+    "lodash": "^4.17.21",
+    "old-dep": "^1.0.0"
+  },
+  "optionalDependencies": {
+    "fsevents": "^2.3.3"
+  }
+}
+`
+	writeFile(t, filepath.Join(dir, project.PackageJSONFile), original)
+
+	// Step 1: ReadPackageJSON.
+	pkg, err := project.ReadPackageJSON(dir)
+	if err != nil {
+		t.Fatalf("ReadPackageJSON failed: %v", err)
+	}
+	wantExtraKeys := []string{
+		"customBool", "customNested", "customNull", "customNum",
+		"exports", "files", "keywords", "license", "main", "peerDependencies", "type",
+	}
+	for _, k := range wantExtraKeys {
+		if _, ok := pkg.Extra[k]; !ok {
+			t.Errorf("missing expected Extra key %q", k)
+		}
+	}
+
+	// Step 2: Modify Dependencies (add, update, remove) and WritePackageJSON.
+	pkg.Dependencies["tsx"] = "^4.19.0"
+	pkg.Dependencies["lodash"] = "^4.17.22"
+	delete(pkg.Dependencies, "old-dep")
+
+	if err := project.WritePackageJSON(dir, pkg); err != nil {
+		t.Fatalf("WritePackageJSON failed: %v", err)
+	}
+
+	// Step 3: ReadPackageJSON again and verify both modified Dependencies and all Extra keys.
+	roundTripped, err := project.ReadPackageJSON(dir)
+	if err != nil {
+		t.Fatalf("ReadPackageJSON after write failed: %v", err)
+	}
+	wantDeps := map[string]string{
+		"lodash": "^4.17.22",
+		"tsx":    "^4.19.0",
+	}
+	if !reflect.DeepEqual(roundTripped.Dependencies, wantDeps) {
+		t.Errorf("Dependencies = %#v, want %#v", roundTripped.Dependencies, wantDeps)
+	}
+	wantOpt := map[string]string{"fsevents": "^2.3.3"}
+	if !reflect.DeepEqual(roundTripped.OptionalDependencies, wantOpt) {
+		t.Errorf("OptionalDependencies = %#v, want %#v", roundTripped.OptionalDependencies, wantOpt)
+	}
+
+	// Compare semantic JSON equality of every preserved Extra key against original.
+	var origMap, afterMap map[string]any
+	if err := json.Unmarshal([]byte(original), &origMap); err != nil {
+		t.Fatalf("unmarshal original JSON: %v", err)
+	}
+	afterRaw, err := os.ReadFile(filepath.Join(dir, project.PackageJSONFile))
+	if err != nil {
+		t.Fatalf("ReadFile after write: %v", err)
+	}
+	if err := json.Unmarshal(afterRaw, &afterMap); err != nil {
+		t.Fatalf("unmarshal after JSON: %v", err)
+	}
+	for _, k := range wantExtraKeys {
+		if !reflect.DeepEqual(afterMap[k], origMap[k]) {
+			t.Errorf("preserved key %q mismatch:\n got: %#v\nwant: %#v", k, afterMap[k], origMap[k])
+		}
+		if _, ok := roundTripped.Extra[k]; !ok {
+			t.Errorf("roundTripped.Extra missing key %q", k)
+		}
+	}
+}
+
+func TestPackageJSONNoHTMLEscapingInKnownAndExtra(t *testing.T) {
+	dir := t.TempDir()
+	input := `{
+  "name": "html-unescaped",
+  "version": "1.0.0",
+  "scripts": {
+    "check": "node -e 'process.exit(1 < 2 && 3 > 2 ? 0 : 1)'"
+  },
+  "dependencies": {
+    "dep-a": ">=18 <22"
+  },
+  "optionalDependencies": {
+    "opt-a": ">=1.0.0 <2.0.0"
+  },
+  "engines": {
+    "node": ">=18 <22"
+  },
+  "peerDependencies": {
+    "react": ">=18 <22",
+    "next": ">=14 <16"
+  },
+  "customExpr": "a >=18 && b <22",
+  "custom<>&Key": {
+    "range": ">=18 <22"
+  }
+}
+`
+	writeFile(t, filepath.Join(dir, project.PackageJSONFile), input)
+
+	pkg, err := project.ReadPackageJSON(dir)
+	if err != nil {
+		t.Fatalf("ReadPackageJSON failed: %v", err)
+	}
+	if err := project.WritePackageJSON(dir, pkg); err != nil {
+		t.Fatalf("WritePackageJSON failed: %v", err)
+	}
+
+	rawBytes, err := os.ReadFile(filepath.Join(dir, project.PackageJSONFile))
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	text := string(rawBytes)
+
+	for _, escaped := range []string{`\u003c`, `\u003e`, `\u0026`} {
+		if strings.Contains(text, escaped) {
+			t.Errorf("output must not contain HTML-escaped sequence %s:\n%s", escaped, text)
+		}
+	}
+
+	wantSubstrings := []string{
+		`"dep-a": ">=18 <22"`,
+		`"opt-a": ">=1.0.0 <2.0.0"`,
+		`"node": ">=18 <22"`,
+		`"react": ">=18 <22"`,
+		`"next": ">=14 <16"`,
+		`"customExpr": "a >=18 && b <22"`,
+		`"custom<>&Key": {`,
+		`1 < 2 && 3 > 2`,
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(text, want) {
+			t.Errorf("expected unescaped substring %q in output:\n%s", want, text)
+		}
+	}
+}
+
+func TestPackageJSONDeterministicOrderingAndNoDuplicateKeys(t *testing.T) {
+	t.Run("known fields precede alphabetically sorted Extra keys and duplicate known keys in Extra are ignored", func(t *testing.T) {
+		dir := t.TempDir()
+		pkg := &project.PackageJSON{
+			Name:        "ordered-pkg",
+			Version:     "2.0.0",
+			Description: "Deterministic ordering test",
+			Private:     true,
+			Scripts:     map[string]string{"test": "node --test"},
+			Dependencies: map[string]string{
+				"esbuild": "^0.28.2",
+			},
+			DevDependencies: map[string]string{
+				"typescript": "^5.7.0",
+			},
+			OptionalDependencies: map[string]string{
+				"fsevents": "^2.3.3",
+			},
+			Engines: &project.Engines{Node: ">=18 <22"},
+			Bin:     "./bin/cli.js",
+			Extra: map[string]json.RawMessage{
+				// Unknown keys in intentionally unsorted order.
+				"zebra":            json.RawMessage(`"last"`),
+				"type":             json.RawMessage(`"module"`),
+				"alpha":            json.RawMessage(`"first-extra"`),
+				"main":             json.RawMessage(`"./index.js"`),
+				"exports":          json.RawMessage(`{".":"./index.js"}`),
+				"peerDependencies": json.RawMessage(`{"react":">=18 <22"}`),
+				"files":            json.RawMessage(`["dist"]`),
+				"license":          json.RawMessage(`"MPL-2.0"`),
+				"keywords":         json.RawMessage(`["n1"]`),
+				// Colliding known key names that MUST be ignored (no duplicates).
+				"name":                 json.RawMessage(`"shadow-name"`),
+				"version":              json.RawMessage(`"9.9.9"`),
+				"dependencies":         json.RawMessage(`{"evil":"1.0.0"}`),
+				"optionalDependencies": json.RawMessage(`{"evil-opt":"1.0.0"}`),
+				"engines":              json.RawMessage(`{"node":">=99"}`),
+				"bin":                  json.RawMessage(`"./shadow.js"`),
+			},
+		}
+
+		if err := project.WritePackageJSON(dir, pkg); err != nil {
+			t.Fatalf("WritePackageJSON failed: %v", err)
+		}
+		firstBytes, err := os.ReadFile(filepath.Join(dir, project.PackageJSONFile))
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+
+		// Parse top-level JSON keys in exact wire order and verify zero duplicates.
+		gotKeys := parseTopLevelJSONKeys(t, firstBytes)
+		wantKeys := []string{
+			// Known fields in canonical struct order:
+			"name",
+			"version",
+			"description",
+			"private",
+			"scripts",
+			"dependencies",
+			"devDependencies",
+			"optionalDependencies",
+			"engines",
+			"bin",
+			// Non-colliding Extra keys in alphabetical order:
+			"alpha",
+			"exports",
+			"files",
+			"keywords",
+			"license",
+			"main",
+			"peerDependencies",
+			"type",
+			"zebra",
+		}
+		if !reflect.DeepEqual(gotKeys, wantKeys) {
+			t.Fatalf("top-level JSON key order mismatch:\n got: %v\nwant: %v\nraw:\n%s", gotKeys, wantKeys, string(firstBytes))
+		}
+
+		// Verify struct values won over colliding Extra entries.
+		readBack, err := project.ReadPackageJSON(dir)
+		if err != nil {
+			t.Fatalf("ReadPackageJSON: %v", err)
+		}
+		if readBack.Name != "ordered-pkg" || readBack.Version != "2.0.0" {
+			t.Errorf("known fields overwritten by Extra: name=%q version=%q", readBack.Name, readBack.Version)
+		}
+		if _, hasEvil := readBack.Dependencies["evil"]; hasEvil {
+			t.Errorf("colliding Extra dependencies leaked into output: %#v", readBack.Dependencies)
+		}
+
+		// Verify deterministic byte-for-byte output across repeated writes.
+		for i := range 5 {
+			if err := project.WritePackageJSON(dir, pkg); err != nil {
+				t.Fatalf("repeat WritePackageJSON %d failed: %v", i, err)
+			}
+			againBytes, err := os.ReadFile(filepath.Join(dir, project.PackageJSONFile))
+			if err != nil {
+				t.Fatalf("repeat ReadFile %d: %v", i, err)
+			}
+			if !bytes.Equal(againBytes, firstBytes) {
+				t.Fatalf("non-deterministic output on write %d:\n got:\n%s\nwant:\n%s", i, string(againBytes), string(firstBytes))
+			}
+		}
+	})
+
+	t.Run("Extra-only PackageJSON without known fields marshals cleanly", func(t *testing.T) {
+		dir := t.TempDir()
+		pkg := &project.PackageJSON{
+			Extra: map[string]json.RawMessage{
+				"type":    json.RawMessage(`"module"`),
+				"license": json.RawMessage(`"MPL-2.0"`),
+				"empty":   nil,
+			},
+		}
+		if err := project.WritePackageJSON(dir, pkg); err != nil {
+			t.Fatalf("WritePackageJSON failed: %v", err)
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, project.PackageJSONFile))
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		gotKeys := parseTopLevelJSONKeys(t, raw)
+		wantKeys := []string{"empty", "license", "type"}
+		if !reflect.DeepEqual(gotKeys, wantKeys) {
+			t.Fatalf("keys = %v, want %v\nraw:\n%s", gotKeys, wantKeys, string(raw))
+		}
+		if !strings.Contains(string(raw), `"empty": null`) {
+			t.Errorf("expected nil Extra RawMessage to encode as null, got:\n%s", string(raw))
+		}
+	})
+
+	t.Run("Extra containing only colliding known keys produces no duplicates", func(t *testing.T) {
+		dir := t.TempDir()
+		pkg := &project.PackageJSON{
+			Name: "only-known",
+			Extra: map[string]json.RawMessage{
+				"name":    json.RawMessage(`"ignored"`),
+				"version": json.RawMessage(`"9.9.9"`),
+			},
+		}
+		if err := project.WritePackageJSON(dir, pkg); err != nil {
+			t.Fatalf("WritePackageJSON failed: %v", err)
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, project.PackageJSONFile))
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		gotKeys := parseTopLevelJSONKeys(t, raw)
+		wantKeys := []string{"name"}
+		if !reflect.DeepEqual(gotKeys, wantKeys) {
+			t.Fatalf("keys = %v, want %v\nraw:\n%s", gotKeys, wantKeys, string(raw))
+		}
+	})
+
+	t.Run("invalid JSON in Extra returns error from WritePackageJSON", func(t *testing.T) {
+		dir := t.TempDir()
+		pkg := &project.PackageJSON{
+			Name: "bad-extra",
+			Extra: map[string]json.RawMessage{
+				"broken": json.RawMessage(`{not valid json`),
+			},
+		}
+		if err := project.WritePackageJSON(dir, pkg); err == nil {
+			t.Fatalf("WritePackageJSON expected error for invalid Extra JSON, got nil")
+		}
+	})
+}
+
+func parseTopLevelJSONKeys(t *testing.T, data []byte) []string {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		t.Fatalf("read opening token: %v", err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		t.Fatalf("expected '{' opening token, got %v", tok)
+	}
+
+	var keys []string
+	seen := make(map[string]int)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			t.Fatalf("read key token: %v", err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			t.Fatalf("expected string key token, got %T (%v)", keyTok, keyTok)
+		}
+		seen[key]++
+		if seen[key] > 1 {
+			t.Errorf("duplicate top-level JSON key %q found in output:\n%s", key, string(data))
+		}
+		keys = append(keys, key)
+
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			t.Fatalf("decode value for key %q: %v", key, err)
+		}
+	}
+
+	endTok, err := dec.Token()
+	if err != nil {
+		t.Fatalf("read closing token: %v", err)
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		t.Fatalf("expected '}' closing token, got %v", endTok)
+	}
+	return keys
+}

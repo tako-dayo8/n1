@@ -868,3 +868,643 @@ func TestClientDownloadTarball(t *testing.T) {
 		}
 	})
 }
+
+func TestVersionMetaUnmarshalOptionalAndPlatformFields(t *testing.T) {
+	tests := []struct {
+		name        string
+		rawJSON     string
+		wantOptDeps map[string]string
+		wantOS      []string
+		wantCPU     []string
+		wantLibc    []string
+		wantErr     bool
+	}{
+		{
+			name:        "optionalDependencies as object",
+			rawJSON:     `{"name":"esbuild","version":"0.28.2","optionalDependencies":{"@esbuild/linux-x64":"0.28.2","@esbuild/darwin-arm64":"0.28.2"}}`,
+			wantOptDeps: map[string]string{"@esbuild/linux-x64": "0.28.2", "@esbuild/darwin-arm64": "0.28.2"},
+		},
+		{
+			name:        "optionalDependencies as empty object",
+			rawJSON:     `{"name":"esbuild","version":"0.28.2","optionalDependencies":{}}`,
+			wantOptDeps: map[string]string{},
+		},
+		{
+			name:        "optionalDependencies as null",
+			rawJSON:     `{"name":"esbuild","version":"0.28.2","optionalDependencies":null}`,
+			wantOptDeps: nil,
+		},
+		{
+			name:        "optionalDependencies as empty array",
+			rawJSON:     `{"name":"legacy","version":"1.0.0","optionalDependencies":[]}`,
+			wantOptDeps: nil,
+		},
+		{
+			name:        "optionalDependencies omitted",
+			rawJSON:     `{"name":"plain","version":"1.0.0"}`,
+			wantOptDeps: nil,
+		},
+		{
+			name:    "optionalDependencies as non-empty array errors",
+			rawJSON: `{"name":"bad","version":"1.0.0","optionalDependencies":["fsevents"]}`,
+			wantErr: true,
+		},
+		{
+			name:    "optionalDependencies as number errors",
+			rawJSON: `{"name":"bad","version":"1.0.0","optionalDependencies":42}`,
+			wantErr: true,
+		},
+		{
+			name:     "os cpu libc as arrays",
+			rawJSON:  `{"name":"@rollup/rollup-linux-x64-musl","version":"4.70.2","os":["linux","!win32"],"cpu":["x64","arm64"],"libc":["musl","glibc"]}`,
+			wantOS:   []string{"linux", "!win32"},
+			wantCPU:  []string{"x64", "arm64"},
+			wantLibc: []string{"musl", "glibc"},
+		},
+		{
+			name:     "os cpu libc as single strings",
+			rawJSON:  `{"name":"@rollup/rollup-linux-x64-musl","version":"4.70.2","os":"linux","cpu":"x64","libc":"musl"}`,
+			wantOS:   []string{"linux"},
+			wantCPU:  []string{"x64"},
+			wantLibc: []string{"musl"},
+		},
+		{
+			name:     "os cpu libc as null",
+			rawJSON:  `{"name":"pkg","version":"1.0.0","os":null,"cpu":null,"libc":null}`,
+			wantOS:   nil,
+			wantCPU:  nil,
+			wantLibc: nil,
+		},
+		{
+			name:     "os cpu libc omitted",
+			rawJSON:  `{"name":"pkg","version":"1.0.0"}`,
+			wantOS:   nil,
+			wantCPU:  nil,
+			wantLibc: nil,
+		},
+		{
+			name:     "os cpu libc as empty or whitespace strings normalize to nil",
+			rawJSON:  `{"name":"pkg","version":"1.0.0","os":"","cpu":"   ","libc":"\t\n "}`,
+			wantOS:   nil,
+			wantCPU:  nil,
+			wantLibc: nil,
+		},
+		{
+			name:     "os cpu libc as empty arrays normalize to nil",
+			rawJSON:  `{"name":"pkg","version":"1.0.0","os":[],"cpu":[],"libc":[]}`,
+			wantOS:   nil,
+			wantCPU:  nil,
+			wantLibc: nil,
+		},
+		{
+			name:     "os cpu libc trim whitespace and drop empty array items",
+			rawJSON:  `{"name":"pkg","version":"1.0.0","os":["  linux ","","   ","\t!darwin\n"],"cpu":["  x64  "],"libc":["","   "]}`,
+			wantOS:   []string{"linux", "!darwin"},
+			wantCPU:  []string{"x64"},
+			wantLibc: nil,
+		},
+		{
+			name:     "single string trims surrounding whitespace",
+			rawJSON:  `{"name":"pkg","version":"1.0.0","os":"  darwin  ","cpu":"\tarm64\n","libc":" glibc "}`,
+			wantOS:   []string{"darwin"},
+			wantCPU:  []string{"arm64"},
+			wantLibc: []string{"glibc"},
+		},
+		{
+			name:    "os as number errors",
+			rawJSON: `{"name":"pkg","version":"1.0.0","os":123}`,
+			wantErr: true,
+		},
+		{
+			name:    "cpu as object errors",
+			rawJSON: `{"name":"pkg","version":"1.0.0","cpu":{"arch":"x64"}}`,
+			wantErr: true,
+		},
+		{
+			name:    "libc as boolean errors",
+			rawJSON: `{"name":"pkg","version":"1.0.0","libc":true}`,
+			wantErr: true,
+		},
+		{
+			name:    "os array with non-string element errors",
+			rawJSON: `{"name":"pkg","version":"1.0.0","os":["linux",123]}`,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var vm registry.VersionMeta
+			err := json.Unmarshal([]byte(tc.rawJSON), &vm)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("json.Unmarshal expected error, got nil (vm=%+v)", vm)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("json.Unmarshal failed: %v", err)
+			}
+			if !reflect.DeepEqual(vm.OptionalDependencies, tc.wantOptDeps) {
+				t.Errorf("vm.OptionalDependencies = %#v, want %#v", vm.OptionalDependencies, tc.wantOptDeps)
+			}
+			if !reflect.DeepEqual(vm.OS, tc.wantOS) {
+				t.Errorf("vm.OS = %#v, want %#v", vm.OS, tc.wantOS)
+			}
+			if !reflect.DeepEqual(vm.CPU, tc.wantCPU) {
+				t.Errorf("vm.CPU = %#v, want %#v", vm.CPU, tc.wantCPU)
+			}
+			if !reflect.DeepEqual(vm.Libc, tc.wantLibc) {
+				t.Errorf("vm.Libc = %#v, want %#v", vm.Libc, tc.wantLibc)
+			}
+		})
+	}
+
+	t.Run("PackageMeta unmarshal preserves optionalDependencies and platform constraints", func(t *testing.T) {
+		raw := `{
+			"name": "esbuild",
+			"dist-tags": {"latest": "0.28.2"},
+			"versions": {
+				"0.28.2": {
+					"name": "esbuild",
+					"version": "0.28.2",
+					"optionalDependencies": {"@esbuild/linux-x64": "0.28.2"},
+					"os": ["linux"],
+					"cpu": "x64",
+					"libc": ["glibc"],
+					"dist": {"tarball": "https://example.invalid/esbuild-0.28.2.tgz"}
+				}
+			}
+		}`
+		var meta registry.PackageMeta
+		if err := json.Unmarshal([]byte(raw), &meta); err != nil {
+			t.Fatalf("json.Unmarshal(PackageMeta) failed: %v", err)
+		}
+		vm := meta.Versions["0.28.2"]
+		if !reflect.DeepEqual(vm.OptionalDependencies, map[string]string{"@esbuild/linux-x64": "0.28.2"}) {
+			t.Errorf("vm.OptionalDependencies = %#v", vm.OptionalDependencies)
+		}
+		if !reflect.DeepEqual(vm.OS, []string{"linux"}) {
+			t.Errorf("vm.OS = %#v, want [linux]", vm.OS)
+		}
+		if !reflect.DeepEqual(vm.CPU, []string{"x64"}) {
+			t.Errorf("vm.CPU = %#v, want [x64]", vm.CPU)
+		}
+		if !reflect.DeepEqual(vm.Libc, []string{"glibc"}) {
+			t.Errorf("vm.Libc = %#v, want [glibc]", vm.Libc)
+		}
+	})
+}
+
+func TestClientFetchVersionMeta(t *testing.T) {
+	t.Run("unscoped and scoped requests send abbreviated Accept and decode full manifest", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			seenPaths   []string
+			seenURIs    []string
+			seenAccepts []string
+		)
+
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			seenPaths = append(seenPaths, r.URL.EscapedPath())
+			seenURIs = append(seenURIs, r.RequestURI)
+			seenAccepts = append(seenAccepts, r.Header.Get("Accept"))
+			mu.Unlock()
+
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.EscapedPath() {
+			case "/esbuild/0.28.2":
+				_, _ = w.Write([]byte(`{
+					"name": "esbuild",
+					"version": "0.28.2",
+					"dependencies": {"helper": "^1.0.0"},
+					"optionalDependencies": {"@esbuild/linux-x64": "0.28.2", "@esbuild/darwin-arm64": "0.28.2"},
+					"os": ["linux", "darwin", "win32"],
+					"cpu": ["x64", "arm64"],
+					"bin": {"esbuild": "bin/esbuild"},
+					"dist": {
+						"tarball": "https://registry.npmjs.org/esbuild/-/esbuild-0.28.2.tgz",
+						"shasum": "0123456789abcdef0123456789abcdef01234567",
+						"integrity": "sha512-esbuild=="
+					}
+				}`))
+			case "/@rollup%2frollup-linux-x64-musl/4.70.2":
+				_, _ = w.Write([]byte(`{
+					"name": "@rollup/rollup-linux-x64-musl",
+					"version": "4.70.2",
+					"os": ["linux"],
+					"cpu": ["x64"],
+					"libc": ["musl"],
+					"optionalDependencies": [],
+					"bin": "./rollup.node",
+					"dist": {
+						"tarball": "https://registry.npmjs.org/@rollup/rollup-linux-x64-musl/-/rollup-linux-x64-musl-4.70.2.tgz",
+						"integrity": "sha512-rollupmusl=="
+					}
+				}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		srv.Start()
+		defer srv.Close()
+
+		client := registry.NewClient(srv.URL, t.TempDir())
+		ctx := context.Background()
+
+		// Unscoped version manifest.
+		esbuild, err := client.FetchVersionMeta(ctx, "esbuild", "0.28.2")
+		if err != nil {
+			t.Fatalf("FetchVersionMeta(esbuild@0.28.2) failed: %v", err)
+		}
+		if esbuild.Name != "esbuild" || esbuild.Version != "0.28.2" {
+			t.Errorf("got name/version %q/%q, want esbuild/0.28.2", esbuild.Name, esbuild.Version)
+		}
+		if !reflect.DeepEqual(esbuild.Dependencies, map[string]string{"helper": "^1.0.0"}) {
+			t.Errorf("esbuild.Dependencies = %#v", esbuild.Dependencies)
+		}
+		wantOpt := map[string]string{"@esbuild/linux-x64": "0.28.2", "@esbuild/darwin-arm64": "0.28.2"}
+		if !reflect.DeepEqual(esbuild.OptionalDependencies, wantOpt) {
+			t.Errorf("esbuild.OptionalDependencies = %#v, want %#v", esbuild.OptionalDependencies, wantOpt)
+		}
+		if !reflect.DeepEqual(esbuild.OS, []string{"linux", "darwin", "win32"}) {
+			t.Errorf("esbuild.OS = %#v", esbuild.OS)
+		}
+		if !reflect.DeepEqual(esbuild.CPU, []string{"x64", "arm64"}) {
+			t.Errorf("esbuild.CPU = %#v", esbuild.CPU)
+		}
+		if !reflect.DeepEqual(esbuild.Bin, map[string]string{"esbuild": "bin/esbuild"}) {
+			t.Errorf("esbuild.Bin = %#v", esbuild.Bin)
+		}
+		if esbuild.Dist.Tarball != "https://registry.npmjs.org/esbuild/-/esbuild-0.28.2.tgz" || esbuild.Dist.Integrity != "sha512-esbuild==" {
+			t.Errorf("esbuild.Dist = %+v", esbuild.Dist)
+		}
+
+		// Scoped version manifest with libc.
+		rollup, err := client.FetchVersionMeta(ctx, "@rollup/rollup-linux-x64-musl", "4.70.2")
+		if err != nil {
+			t.Fatalf("FetchVersionMeta(@rollup/rollup-linux-x64-musl@4.70.2) failed: %v", err)
+		}
+		if rollup.Name != "@rollup/rollup-linux-x64-musl" || rollup.Version != "4.70.2" {
+			t.Errorf("got name/version %q/%q", rollup.Name, rollup.Version)
+		}
+		if !reflect.DeepEqual(rollup.OS, []string{"linux"}) {
+			t.Errorf("rollup.OS = %#v, want [linux]", rollup.OS)
+		}
+		if !reflect.DeepEqual(rollup.CPU, []string{"x64"}) {
+			t.Errorf("rollup.CPU = %#v, want [x64]", rollup.CPU)
+		}
+		if !reflect.DeepEqual(rollup.Libc, []string{"musl"}) {
+			t.Errorf("rollup.Libc = %#v, want [musl]", rollup.Libc)
+		}
+		if rollup.OptionalDependencies != nil {
+			t.Errorf("rollup.OptionalDependencies = %#v, want nil", rollup.OptionalDependencies)
+		}
+		if !reflect.DeepEqual(rollup.Bin, map[string]string{"rollup-linux-x64-musl": "./rollup.node"}) {
+			t.Errorf("rollup.Bin = %#v", rollup.Bin)
+		}
+		if rollup.Dist.Integrity != "sha512-rollupmusl==" {
+			t.Errorf("rollup.Dist = %+v", rollup.Dist)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		wantPaths := []string{"/esbuild/0.28.2", "/@rollup%2frollup-linux-x64-musl/4.70.2"}
+		if !reflect.DeepEqual(seenPaths, wantPaths) {
+			t.Errorf("seenPaths = %#v, want %#v", seenPaths, wantPaths)
+		}
+		if !reflect.DeepEqual(seenURIs, wantPaths) {
+			t.Errorf("seenURIs = %#v, want %#v", seenURIs, wantPaths)
+		}
+		wantAccepts := []string{registry.AbbreviatedAcceptHeader, registry.AbbreviatedAcceptHeader}
+		if !reflect.DeepEqual(seenAccepts, wantAccepts) {
+			t.Errorf("seenAccepts = %#v, want %#v", seenAccepts, wantAccepts)
+		}
+	})
+
+	t.Run("fallback name and version when omitted in version manifest", func(t *testing.T) {
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"bin": "./cli.js",
+				"os": "linux",
+				"dist": {"tarball": "https://example.invalid/tool-1.2.3.tgz"}
+			}`))
+		}))
+		srv.Start()
+		defer srv.Close()
+
+		client := registry.NewClient(srv.URL, t.TempDir())
+		vm, err := client.FetchVersionMeta(context.Background(), "@scope/my-tool", "1.2.3")
+		if err != nil {
+			t.Fatalf("FetchVersionMeta failed: %v", err)
+		}
+		if vm.Name != "@scope/my-tool" {
+			t.Errorf("vm.Name = %q, want %q", vm.Name, "@scope/my-tool")
+		}
+		if vm.Version != "1.2.3" {
+			t.Errorf("vm.Version = %q, want %q", vm.Version, "1.2.3")
+		}
+		if !reflect.DeepEqual(vm.Bin, map[string]string{"my-tool": "./cli.js"}) {
+			t.Errorf("vm.Bin = %#v, want map[my-tool:./cli.js]", vm.Bin)
+		}
+	})
+
+	t.Run("immutable cache hit makes zero HTTP requests", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"name": "@rollup/rollup-linux-x64-musl",
+				"version": "4.70.2",
+				"os": ["linux"],
+				"cpu": ["x64"],
+				"libc": ["musl"],
+				"dist": {"tarball": "https://example.invalid/rollup.tgz", "integrity": "sha512-cached=="}
+			}`))
+		}))
+		srv.Start()
+		defer srv.Close()
+
+		cacheDir := t.TempDir()
+		client := registry.NewClient(srv.URL, cacheDir)
+		ctx := context.Background()
+
+		// 1st call populates immutable cache.
+		vm1, err := client.FetchVersionMeta(ctx, "@rollup/rollup-linux-x64-musl", "4.70.2")
+		if err != nil {
+			t.Fatalf("1st FetchVersionMeta failed: %v", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("HTTP calls after 1st fetch = %d, want 1", got)
+		}
+
+		// Verify expected immutable cache path: <CacheDir>/versions/<encoded>@<ver>.json.
+		encoded := config.EncodePackageName("@rollup/rollup-linux-x64-musl")
+		cachePath := filepath.Join(cacheDir, "versions", encoded+"@4.70.2.json")
+		if _, err := os.Stat(cachePath); err != nil {
+			t.Fatalf("expected version cache file at %s: %v", cachePath, err)
+		}
+
+		// 2nd call hits cache directly with 0 HTTP requests.
+		vm2, err := client.FetchVersionMeta(ctx, "@rollup/rollup-linux-x64-musl", "4.70.2")
+		if err != nil {
+			t.Fatalf("2nd FetchVersionMeta failed: %v", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("HTTP calls after 2nd fetch = %d, want 1 (cache hit must make 0 HTTP requests)", got)
+		}
+		if !reflect.DeepEqual(vm2, vm1) {
+			t.Errorf("cached vm2 = %+v, want %+v", vm2, vm1)
+		}
+
+		// 3rd call succeeds even after server shuts down.
+		srv.Close()
+		vm3, err := client.FetchVersionMeta(ctx, "@rollup/rollup-linux-x64-musl", "4.70.2")
+		if err != nil {
+			t.Fatalf("3rd FetchVersionMeta after server close failed: %v", err)
+		}
+		if !reflect.DeepEqual(vm3, vm1) {
+			t.Errorf("offline cached vm3 = %+v, want %+v", vm3, vm1)
+		}
+	})
+
+	t.Run("corrupt cache file automatically recovered by refetching", func(t *testing.T) {
+		corruptCases := []struct {
+			name    string
+			content string
+		}{
+			{name: "truncated JSON", content: `{"name": "esbuild", "version":`},
+			{name: "JSON array instead of object", content: `["not","an","object"]`},
+			{name: "empty file", content: ``},
+		}
+
+		for _, tc := range corruptCases {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls atomic.Int32
+				srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{
+						"name": "@esbuild/linux-x64",
+						"version": "0.28.2",
+						"os": ["linux"],
+						"cpu": ["x64"],
+						"dist": {"tarball": "https://example.invalid/esbuild-linux-x64.tgz", "integrity": "sha512-recovered=="}
+					}`))
+				}))
+				srv.Start()
+				defer srv.Close()
+
+				cacheDir := t.TempDir()
+				encoded := config.EncodePackageName("@esbuild/linux-x64")
+				cachePath := filepath.Join(cacheDir, "versions", encoded+"@0.28.2.json")
+				if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
+					t.Fatalf("MkdirAll: %v", err)
+				}
+				if err := os.WriteFile(cachePath, []byte(tc.content), 0o644); err != nil {
+					t.Fatalf("WriteFile corrupt cache: %v", err)
+				}
+
+				client := registry.NewClient(srv.URL, cacheDir)
+				ctx := context.Background()
+
+				// 1st call detects corrupt cache, removes it, refetches from server, and rewrites cache.
+				vm, err := client.FetchVersionMeta(ctx, "@esbuild/linux-x64", "0.28.2")
+				if err != nil {
+					t.Fatalf("FetchVersionMeta failed to recover from corrupt cache: %v", err)
+				}
+				if got := calls.Load(); got != 1 {
+					t.Fatalf("HTTP calls = %d, want 1", got)
+				}
+				if vm.Dist.Integrity != "sha512-recovered==" || !reflect.DeepEqual(vm.OS, []string{"linux"}) {
+					t.Errorf("unexpected recovered vm: %+v", vm)
+				}
+
+				// 2nd call should now hit the repaired cache with 0 additional HTTP requests.
+				vm2, err := client.FetchVersionMeta(ctx, "@esbuild/linux-x64", "0.28.2")
+				if err != nil {
+					t.Fatalf("2nd FetchVersionMeta after recovery failed: %v", err)
+				}
+				if got := calls.Load(); got != 1 {
+					t.Fatalf("HTTP calls after recovery = %d, want 1", got)
+				}
+				if !reflect.DeepEqual(vm2, vm) {
+					t.Errorf("vm2 = %+v, want %+v", vm2, vm)
+				}
+			})
+		}
+	})
+
+	t.Run("HTTP 404 500 and malformed JSON responses", func(t *testing.T) {
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.EscapedPath() {
+			case "/missing-pkg/1.0.0", "/@scope%2fmissing/9.9.9":
+				w.WriteHeader(http.StatusNotFound)
+			case "/server-error/1.0.0":
+				w.WriteHeader(http.StatusInternalServerError)
+			case "/bad-json/1.0.0":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{not valid json`))
+			case "/array-json/1.0.0":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`[]`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		srv.Start()
+		defer srv.Close()
+
+		cacheDir := t.TempDir()
+		client := registry.NewClient(srv.URL, cacheDir)
+		ctx := context.Background()
+
+		if _, err := client.FetchVersionMeta(ctx, "missing-pkg", "1.0.0"); !errors.Is(err, registry.ErrPackageNotFound) {
+			t.Errorf("404 unscoped err = %v, want wrapped ErrPackageNotFound", err)
+		}
+		if _, err := client.FetchVersionMeta(ctx, "@scope/missing", "9.9.9"); !errors.Is(err, registry.ErrPackageNotFound) {
+			t.Errorf("404 scoped err = %v, want wrapped ErrPackageNotFound", err)
+		}
+
+		_, err500 := client.FetchVersionMeta(ctx, "server-error", "1.0.0")
+		if err500 == nil {
+			t.Fatalf("expected error for HTTP 500, got nil")
+		}
+		if errors.Is(err500, registry.ErrPackageNotFound) {
+			t.Errorf("HTTP 500 should not wrap ErrPackageNotFound: %v", err500)
+		}
+
+		if _, err := client.FetchVersionMeta(ctx, "bad-json", "1.0.0"); err == nil {
+			t.Errorf("expected error for malformed JSON, got nil")
+		}
+		if _, err := client.FetchVersionMeta(ctx, "array-json", "1.0.0"); err == nil {
+			t.Errorf("expected error for array JSON, got nil")
+		}
+
+		// None of the failed fetches should leave files in cache.
+		if _, err := os.Stat(filepath.Join(cacheDir, "versions")); !errors.Is(err, os.ErrNotExist) {
+			entries, readErr := os.ReadDir(filepath.Join(cacheDir, "versions"))
+			if readErr == nil && len(entries) > 0 {
+				t.Errorf("expected no cached files after errors, found %d", len(entries))
+			}
+		}
+	})
+
+	t.Run("path traversal and invalid arguments rejected without network calls", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"name":"ok","version":"1.0.0"}`))
+		}))
+		srv.Start()
+		defer srv.Close()
+
+		client := registry.NewClient(srv.URL, t.TempDir())
+		ctx := context.Background()
+
+		var nilClient *registry.Client
+		if _, err := nilClient.FetchVersionMeta(ctx, "esbuild", "0.28.2"); err == nil {
+			t.Errorf("nil client expected error, got nil")
+		}
+
+		invalidCases := []struct {
+			label   string
+			pkgName string
+			version string
+		}{
+			{label: "empty version", pkgName: "esbuild", version: ""},
+			{label: "whitespace version", pkgName: "esbuild", version: "   "},
+			{label: "parent traversal version", pkgName: "esbuild", version: "../evil"},
+			{label: "nested traversal version", pkgName: "esbuild", version: "1.0.0/../../evil"},
+			{label: "dotdot version", pkgName: "esbuild", version: ".."},
+			{label: "dot version", pkgName: "esbuild", version: "."},
+			{label: "slash in version", pkgName: "esbuild", version: "1.0.0/foo"},
+			{label: "backslash in version", pkgName: "esbuild", version: `1.0.0\foo`},
+			{label: "newline in version", pkgName: "esbuild", version: "1.0.0\n"},
+			{label: "null byte in version", pkgName: "esbuild", version: "1.0.0\x00"},
+			{label: "empty package name", pkgName: "", version: "1.0.0"},
+			{label: "whitespace package name", pkgName: "   ", version: "1.0.0"},
+			{label: "dotdot package name", pkgName: "..", version: "1.0.0"},
+			{label: "dot package name", pkgName: ".", version: "1.0.0"},
+			{label: "backslash in package name", pkgName: `..\evil`, version: "1.0.0"},
+			{label: "newline in package name", pkgName: "pkg\nname", version: "1.0.0"},
+			{label: "null byte in package name", pkgName: "pkg\x00name", version: "1.0.0"},
+		}
+
+		for _, tc := range invalidCases {
+			t.Run(tc.label, func(t *testing.T) {
+				if _, err := client.FetchVersionMeta(ctx, tc.pkgName, tc.version); err == nil {
+					t.Errorf("FetchVersionMeta(%q, %q) expected error, got nil", tc.pkgName, tc.version)
+				}
+			})
+		}
+
+		if got := calls.Load(); got != 0 {
+			t.Errorf("HTTP calls for invalid arguments = %d, want 0", got)
+		}
+	})
+
+	t.Run("concurrent calls are race-safe and populate cache cleanly", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"name": "@rollup/rollup-linux-x64-musl",
+				"version": "4.70.2",
+				"os": ["linux"],
+				"cpu": ["x64"],
+				"libc": ["musl"],
+				"dist": {"tarball": "https://example.invalid/rollup.tgz", "integrity": "sha512-conc=="}
+			}`))
+		}))
+		srv.Start()
+		defer srv.Close()
+
+		cacheDir := t.TempDir()
+		client := registry.NewClient(srv.URL, cacheDir)
+
+		const workers = 16
+		var wg sync.WaitGroup
+		errs := make(chan error, workers)
+
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				vm, err := client.FetchVersionMeta(context.Background(), "@rollup/rollup-linux-x64-musl", "4.70.2")
+				if err != nil {
+					errs <- err
+					return
+				}
+				if vm.Version != "4.70.2" || !reflect.DeepEqual(vm.Libc, []string{"musl"}) {
+					errs <- fmt.Errorf("unexpected vm: %+v", vm)
+				}
+			}()
+		}
+
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Errorf("concurrent FetchVersionMeta error: %v", err)
+		}
+
+		if got := calls.Load(); got != 1 {
+			t.Errorf("HTTP calls across %d concurrent identical fetches = %d, want 1", workers, got)
+		}
+
+		entries, err := os.ReadDir(filepath.Join(cacheDir, "versions"))
+		if err != nil {
+			t.Fatalf("ReadDir(versions): %v", err)
+		}
+		for _, e := range entries {
+			if strings.Contains(e.Name(), ".tmp-") {
+				t.Errorf("leftover temp file in versions cache dir: %s", e.Name())
+			}
+		}
+	})
+}
