@@ -6,12 +6,16 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,7 +28,11 @@ import (
 	"github.com/tako-dayo8/n1/internal/cli"
 	"github.com/tako-dayo8/n1/internal/config"
 	"github.com/tako-dayo8/n1/internal/globalpkg"
+	"github.com/tako-dayo8/n1/internal/lockfile"
+	"github.com/tako-dayo8/n1/internal/pkgmgr"
+	"github.com/tako-dayo8/n1/internal/platform"
 	"github.com/tako-dayo8/n1/internal/project"
+	"github.com/tako-dayo8/n1/internal/registry"
 	"github.com/tako-dayo8/n1/internal/selfupdate"
 	"github.com/tako-dayo8/n1/internal/toolchain"
 )
@@ -1140,4 +1148,968 @@ func TestNodeUninstallCommand(t *testing.T) {
 			t.Errorf("expected n1 node --help to list uninstall; got:\n%s", stdout)
 		}
 	})
+}
+
+type wave5MockPkgVersion struct {
+	Version              string
+	Dependencies         map[string]string
+	OptionalDependencies map[string]string
+	OS                   []string
+	CPU                  []string
+	Libc                 []string
+	Bin                  any
+	Files                map[string]string
+}
+
+type wave5MockPkgEntry struct {
+	DistTags map[string]string
+	Versions map[string]wave5MockPkgVersion
+}
+
+type wave5MockNPMRegistry struct {
+	server   *httptest.Server
+	mu       sync.RWMutex
+	packages map[string]wave5MockPkgEntry
+	tarballs map[string]cliMockTarball
+
+	metaHits        atomic.Int64
+	versionMetaHits atomic.Int64
+	tarballHits     atomic.Int64
+}
+
+func newWave5MockNPMRegistry(t *testing.T, pkgs map[string]wave5MockPkgEntry) *wave5MockNPMRegistry {
+	t.Helper()
+
+	r := &wave5MockNPMRegistry{
+		packages: make(map[string]wave5MockPkgEntry, len(pkgs)),
+		tarballs: make(map[string]cliMockTarball),
+	}
+
+	for name, entry := range pkgs {
+		r.packages[name] = entry
+		for ver, spec := range entry.Versions {
+			v := spec.Version
+			if v == "" {
+				v = ver
+			}
+			tgz := buildCLIPkgTarball(t, name, v, spec.Files)
+			sum := sha512.Sum512(tgz)
+			r.tarballs[name+"@"+v] = cliMockTarball{
+				bytes:     tgz,
+				integrity: "sha512-" + base64.StdEncoding.EncodeToString(sum[:]),
+			}
+		}
+	}
+
+	r.server = httptest.NewUnstartedServer(http.HandlerFunc(r.handleHTTP))
+	r.server.Start()
+	t.Cleanup(r.server.Close)
+	return r
+}
+
+func (r *wave5MockNPMRegistry) resetCounts() {
+	r.metaHits.Store(0)
+	r.versionMetaHits.Store(0)
+	r.tarballHits.Store(0)
+}
+
+func (r *wave5MockNPMRegistry) tarballInfo(name, version string) (string, string) {
+	r.mu.RLock()
+	tb := r.tarballs[name+"@"+version]
+	r.mu.RUnlock()
+	tarballURL := fmt.Sprintf("%s/tarballs/%s/%s.tgz", r.server.URL, config.EncodePackageName(name), version)
+	return tarballURL, tb.integrity
+}
+
+func (r *wave5MockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
+	if strings.HasPrefix(req.URL.Path, "/tarballs/") {
+		r.tarballHits.Add(1)
+		trimmed := strings.TrimPrefix(req.URL.Path, "/tarballs/")
+		idx := strings.LastIndex(trimmed, "/")
+		if idx <= 0 {
+			http.NotFound(w, req)
+			return
+		}
+		encodedName := trimmed[:idx]
+		fileName := trimmed[idx+1:]
+		if !strings.HasSuffix(fileName, ".tgz") {
+			http.NotFound(w, req)
+			return
+		}
+		pkgName := config.DecodePackageName(encodedName)
+		ver := strings.TrimSuffix(fileName, ".tgz")
+
+		r.mu.RLock()
+		tb, ok := r.tarballs[pkgName+"@"+ver]
+		r.mu.RUnlock()
+		if !ok {
+			http.NotFound(w, req)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(tb.bytes)
+		return
+	}
+
+	if gotAccept := req.Header.Get("Accept"); gotAccept != registry.AbbreviatedAcceptHeader {
+		http.Error(w, fmt.Sprintf("unexpected Accept header %q", gotAccept), http.StatusBadRequest)
+		return
+	}
+
+	type rawDist struct {
+		Tarball   string `json:"tarball"`
+		Integrity string `json:"integrity"`
+	}
+	type rawVersion struct {
+		Name                 string            `json:"name"`
+		Version              string            `json:"version"`
+		Dependencies         map[string]string `json:"dependencies,omitempty"`
+		OptionalDependencies map[string]string `json:"optionalDependencies,omitempty"`
+		OS                   []string          `json:"os,omitempty"`
+		CPU                  []string          `json:"cpu,omitempty"`
+		Libc                 []string          `json:"libc,omitempty"`
+		Bin                  any               `json:"bin,omitempty"`
+		Dist                 rawDist           `json:"dist"`
+	}
+
+	escaped := strings.TrimPrefix(req.URL.EscapedPath(), "/")
+	segments := strings.Split(escaped, "/")
+
+	// Version-specific manifest: GET /<encoded-pkg>/<version>
+	if len(segments) == 2 {
+		r.versionMetaHits.Add(1)
+		pkgName, err1 := url.PathUnescape(segments[0])
+		ver, err2 := url.PathUnescape(segments[1])
+		if err1 != nil || err2 != nil {
+			http.NotFound(w, req)
+			return
+		}
+
+		r.mu.RLock()
+		entry, ok := r.packages[pkgName]
+		if !ok {
+			r.mu.RUnlock()
+			http.NotFound(w, req)
+			return
+		}
+		spec, ok := entry.Versions[ver]
+		if !ok {
+			r.mu.RUnlock()
+			http.NotFound(w, req)
+			return
+		}
+		v := spec.Version
+		if v == "" {
+			v = ver
+		}
+		tb := r.tarballs[pkgName+"@"+v]
+		r.mu.RUnlock()
+
+		tarballURL := fmt.Sprintf("%s/tarballs/%s/%s.tgz", r.server.URL, config.EncodePackageName(pkgName), v)
+		payload, err := json.Marshal(rawVersion{
+			Name:                 pkgName,
+			Version:              v,
+			Dependencies:         spec.Dependencies,
+			OptionalDependencies: spec.OptionalDependencies,
+			OS:                   spec.OS,
+			CPU:                  spec.CPU,
+			Libc:                 spec.Libc,
+			Bin:                  spec.Bin,
+			Dist: rawDist{
+				Tarball:   tarballURL,
+				Integrity: tb.integrity,
+			},
+		})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(payload)
+		return
+	}
+
+	// Package packument: GET /<encoded-pkg>
+	r.metaHits.Add(1)
+	pkgName, err := url.PathUnescape(escaped)
+	if err != nil {
+		http.NotFound(w, req)
+		return
+	}
+
+	r.mu.RLock()
+	entry, ok := r.packages[pkgName]
+	if !ok {
+		r.mu.RUnlock()
+		http.NotFound(w, req)
+		return
+	}
+
+	type rawMeta struct {
+		Name     string                `json:"name"`
+		DistTags map[string]string     `json:"dist-tags,omitempty"`
+		Versions map[string]rawVersion `json:"versions"`
+	}
+
+	meta := rawMeta{
+		Name:     pkgName,
+		DistTags: entry.DistTags,
+		Versions: make(map[string]rawVersion, len(entry.Versions)),
+	}
+	for ver, spec := range entry.Versions {
+		v := spec.Version
+		if v == "" {
+			v = ver
+		}
+		tb := r.tarballs[pkgName+"@"+v]
+		tarballURL := fmt.Sprintf("%s/tarballs/%s/%s.tgz", r.server.URL, config.EncodePackageName(pkgName), v)
+		// Match real npm packument behavior: os/cpu/optionalDependencies are present,
+		// while libc is served via the version-specific manifest endpoint.
+		meta.Versions[v] = rawVersion{
+			Name:                 pkgName,
+			Version:              v,
+			Dependencies:         spec.Dependencies,
+			OptionalDependencies: spec.OptionalDependencies,
+			OS:                   spec.OS,
+			CPU:                  spec.CPU,
+			Bin:                  spec.Bin,
+			Dist: rawDist{
+				Tarball:   tarballURL,
+				Integrity: tb.integrity,
+			},
+		}
+	}
+	r.mu.RUnlock()
+
+	payload, err := json.Marshal(meta)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("ETag", fmt.Sprintf(`"wave5-%s"`, config.EncodePackageName(pkgName)))
+	_, _ = w.Write(payload)
+}
+
+func currentHostOS() string {
+	return platform.FromGo(runtime.GOOS, runtime.GOARCH, "").OS
+}
+
+func oppositeHostOS() string {
+	if runtime.GOOS == "darwin" {
+		return "win32"
+	}
+	return "darwin"
+}
+
+func TestListOptionalDependencies(t *testing.T) {
+	hostOS := currentHostOS()
+	otherOS := oppositeHostOS()
+
+	t.Run("renders OptionalDependencies after DevDependencies and filters incompatible host entries", func(t *testing.T) {
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		projDir := t.TempDir()
+		isolateFullCLIEnv(t, n1Home, "http://127.0.0.1:1", "http://127.0.0.1:1")
+
+		if err := project.WritePackageJSON(projDir, &project.PackageJSON{
+			Name:    "opt-list-app",
+			Version: "1.0.0",
+			Dependencies: map[string]string{
+				"dep-a": "^1.0.0",
+			},
+			DevDependencies: map[string]string{
+				"dev-b": "^2.0.0",
+			},
+			OptionalDependencies: map[string]string{
+				"opt-compat":     "^1.0.0",
+				"opt-incompat":   "^3.0.0",
+				"opt-universal":  "^1.2.0",
+				"opt-unresolved": "^4.0.0",
+			},
+		}); err != nil {
+			t.Fatalf("write package.json: %v", err)
+		}
+
+		lf := &lockfile.Lockfile{
+			LockfileVersion: lockfile.CurrentVersion,
+			Root: lockfile.Root{
+				Name: "opt-list-app",
+				Dependencies: map[string]string{
+					"dep-a": "^1.0.0",
+				},
+				DevDependencies: map[string]string{
+					"dev-b": "^2.0.0",
+				},
+				OptionalDependencies: map[string]string{
+					"opt-compat":     "^1.0.0",
+					"opt-incompat":   "^3.0.0",
+					"opt-universal":  "^1.2.0",
+					"opt-unresolved": "^4.0.0",
+				},
+				Resolved: map[string]string{
+					"dep-a":         "1.0.0",
+					"dev-b":         "2.0.0",
+					"opt-compat":    "1.0.0",
+					"opt-incompat":  "3.0.0",
+					"opt-universal": "1.2.0",
+				},
+			},
+			Packages: []lockfile.Package{
+				{
+					Name:      "dep-a",
+					Version:   "1.0.0",
+					Resolved:  "https://example.invalid/dep-a-1.0.0.tgz",
+					Integrity: "sha512-depa",
+				},
+				{
+					Name:      "dev-b",
+					Version:   "2.0.0",
+					Resolved:  "https://example.invalid/dev-b-2.0.0.tgz",
+					Integrity: "sha512-devb",
+				},
+				{
+					Name:      "opt-compat",
+					Version:   "1.0.0",
+					Resolved:  "https://example.invalid/opt-compat-1.0.0.tgz",
+					Integrity: "sha512-optcompat",
+					Optional:  true,
+					OS:        []string{hostOS},
+				},
+				{
+					Name:      "opt-incompat",
+					Version:   "3.0.0",
+					Resolved:  "https://example.invalid/opt-incompat-3.0.0.tgz",
+					Integrity: "sha512-optincompat",
+					Optional:  true,
+					OS:        []string{otherOS},
+				},
+				{
+					Name:      "opt-universal",
+					Version:   "1.2.0",
+					Resolved:  "https://example.invalid/opt-universal-1.2.0.tgz",
+					Integrity: "sha512-optuniv",
+					Optional:  true,
+				},
+			},
+		}
+		if err := lockfile.Write(projDir, lf); err != nil {
+			t.Fatalf("write v2 n1.lock: %v", err)
+		}
+
+		wantStdout := "Dependencies:\n" +
+			"  dep-a ^1.0.0 -> 1.0.0\n" +
+			"\n" +
+			"DevDependencies:\n" +
+			"  dev-b ^2.0.0 -> 2.0.0\n" +
+			"\n" +
+			"OptionalDependencies:\n" +
+			"  opt-compat ^1.0.0 -> 1.0.0\n" +
+			"  opt-incompat ^3.0.0 (not installed)\n" +
+			"  opt-universal ^1.2.0 -> 1.2.0\n" +
+			"  opt-unresolved ^4.0.0 (not installed)\n"
+
+		for _, cmdName := range []string{"list", "ls"} {
+			stdout, stderr, err := executeCmd(cli.Options{WorkDir: projDir}, cmdName)
+			if err != nil {
+				t.Fatalf("n1 %s failed: %v (stderr: %q)", cmdName, err, stderr)
+			}
+			if stderr != "" {
+				t.Errorf("expected empty stderr for n1 %s, got %q", cmdName, stderr)
+			}
+			if stdout != wantStdout {
+				t.Errorf("n1 %s stdout =\n%q\nwant:\n%q", cmdName, stdout, wantStdout)
+			}
+		}
+	})
+
+	t.Run("project with only optionalDependencies does not print Dependencies (none)", func(t *testing.T) {
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		projDir := t.TempDir()
+		isolateFullCLIEnv(t, n1Home, "http://127.0.0.1:1", "http://127.0.0.1:1")
+
+		if err := project.WritePackageJSON(projDir, &project.PackageJSON{
+			Name:    "opt-only-app",
+			Version: "1.0.0",
+			OptionalDependencies: map[string]string{
+				"opt-compat":   "^1.0.0",
+				"opt-incompat": "^2.0.0",
+			},
+		}); err != nil {
+			t.Fatalf("write package.json: %v", err)
+		}
+
+		// Without n1.lock yet.
+		outNoLock, errNoLock, err := executeCmd(cli.Options{WorkDir: projDir}, "list")
+		if err != nil {
+			t.Fatalf("n1 list without lockfile failed: %v (stderr: %q)", err, errNoLock)
+		}
+		wantNoLock := "OptionalDependencies:\n" +
+			"  opt-compat ^1.0.0 (not installed)\n" +
+			"  opt-incompat ^2.0.0 (not installed)\n"
+		if outNoLock != wantNoLock {
+			t.Errorf("n1 list (no lockfile) stdout =\n%q\nwant:\n%q", outNoLock, wantNoLock)
+		}
+		if strings.HasPrefix(outNoLock, "Dependencies:") || strings.Contains(outNoLock, "(none)") {
+			t.Errorf("unexpected Dependencies (none) output for optional-only project: %q", outNoLock)
+		}
+
+		// With v2 n1.lock containing both resolved optional entries.
+		lf := &lockfile.Lockfile{
+			LockfileVersion: lockfile.CurrentVersion,
+			Root: lockfile.Root{
+				Name: "opt-only-app",
+				OptionalDependencies: map[string]string{
+					"opt-compat":   "^1.0.0",
+					"opt-incompat": "^2.0.0",
+				},
+				Resolved: map[string]string{
+					"opt-compat":   "1.0.0",
+					"opt-incompat": "2.0.0",
+				},
+			},
+			Packages: []lockfile.Package{
+				{
+					Name:      "opt-compat",
+					Version:   "1.0.0",
+					Resolved:  "https://example.invalid/opt-compat-1.0.0.tgz",
+					Integrity: "sha512-optcompat",
+					Optional:  true,
+					OS:        []string{hostOS},
+				},
+				{
+					Name:      "opt-incompat",
+					Version:   "2.0.0",
+					Resolved:  "https://example.invalid/opt-incompat-2.0.0.tgz",
+					Integrity: "sha512-optincompat",
+					Optional:  true,
+					OS:        []string{otherOS},
+				},
+			},
+		}
+		if err := lockfile.Write(projDir, lf); err != nil {
+			t.Fatalf("write v2 n1.lock: %v", err)
+		}
+
+		wantWithLock := "OptionalDependencies:\n" +
+			"  opt-compat ^1.0.0 -> 1.0.0\n" +
+			"  opt-incompat ^2.0.0 (not installed)\n"
+
+		for _, cmdName := range []string{"list", "ls"} {
+			stdout, stderr, err := executeCmd(cli.Options{WorkDir: projDir}, cmdName)
+			if err != nil {
+				t.Fatalf("n1 %s failed: %v (stderr: %q)", cmdName, err, stderr)
+			}
+			if stderr != "" {
+				t.Errorf("expected empty stderr for n1 %s, got %q", cmdName, stderr)
+			}
+			if stdout != wantWithLock {
+				t.Errorf("n1 %s stdout =\n%q\nwant:\n%q", cmdName, stdout, wantWithLock)
+			}
+		}
+	})
+
+	t.Run("end-to-end n1 install followed by n1 list reflects host-filtered root optionals", func(t *testing.T) {
+		reg := newWave5MockNPMRegistry(t, map[string]wave5MockPkgEntry{
+			"opt-host": {
+				DistTags: map[string]string{"latest": "1.0.0"},
+				Versions: map[string]wave5MockPkgVersion{
+					"1.0.0": {
+						Version: "1.0.0",
+						OS:      []string{hostOS},
+						Files:   map[string]string{"index.js": "module.exports = 'host';\n"},
+					},
+				},
+			},
+			"opt-other": {
+				DistTags: map[string]string{"latest": "1.0.0"},
+				Versions: map[string]wave5MockPkgVersion{
+					"1.0.0": {
+						Version: "1.0.0",
+						OS:      []string{otherOS},
+						Files:   map[string]string{"index.js": "module.exports = 'other';\n"},
+					},
+				},
+			},
+		})
+
+		n1Home := filepath.Join(t.TempDir(), "n1-home")
+		projDir := t.TempDir()
+		isolateFullCLIEnv(t, n1Home, "http://127.0.0.1:1", reg.server.URL)
+
+		if err := project.WritePackageJSON(projDir, &project.PackageJSON{
+			Name:    "e2e-opt-list",
+			Version: "1.0.0",
+			OptionalDependencies: map[string]string{
+				"opt-host":  "1.0.0",
+				"opt-other": "1.0.0",
+			},
+		}); err != nil {
+			t.Fatalf("write package.json: %v", err)
+		}
+
+		installOut, installErr, err := executeCmd(cli.Options{WorkDir: projDir}, "install")
+		if err != nil {
+			t.Fatalf("n1 install failed: %v (stderr: %q)", err, installErr)
+		}
+		if installOut != "Installed 1 packages\n" {
+			t.Errorf("n1 install stdout = %q, want %q", installOut, "Installed 1 packages\n")
+		}
+		if reg.tarballHits.Load() != 1 {
+			t.Errorf("tarballHits = %d, want 1 (only host-compatible optional downloaded)", reg.tarballHits.Load())
+		}
+		if _, err := os.Stat(filepath.Join(projDir, "node_modules", "opt-host", "index.js")); err != nil {
+			t.Errorf("expected opt-host to be installed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(projDir, "node_modules", "opt-other")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected opt-other not to be installed, stat err: %v", err)
+		}
+
+		listOut, listErr, err := executeCmd(cli.Options{WorkDir: projDir}, "list")
+		if err != nil {
+			t.Fatalf("n1 list failed: %v (stderr: %q)", err, listErr)
+		}
+		if listErr != "" {
+			t.Errorf("expected empty stderr for n1 list, got %q", listErr)
+		}
+		wantList := "OptionalDependencies:\n" +
+			"  opt-host 1.0.0 -> 1.0.0\n" +
+			"  opt-other 1.0.0 (not installed)\n"
+		if listOut != wantList {
+			t.Errorf("n1 list stdout =\n%q\nwant:\n%q", listOut, wantList)
+		}
+	})
+}
+
+func TestInstallLegacyV1LockfileMigration(t *testing.T) {
+	hostOS := currentHostOS()
+	otherOS := oppositeHostOS()
+
+	reg := newWave5MockNPMRegistry(t, map[string]wave5MockPkgEntry{
+		"app-core": {
+			DistTags: map[string]string{"latest": "1.0.0"},
+			Versions: map[string]wave5MockPkgVersion{
+				"1.0.0": {
+					Version: "1.0.0",
+					OptionalDependencies: map[string]string{
+						"native-compat": "1.0.0",
+						"native-other":  "1.0.0",
+					},
+					Files: map[string]string{"index.js": "module.exports = 'core';\n"},
+				},
+			},
+		},
+		"native-compat": {
+			DistTags: map[string]string{"latest": "1.0.0"},
+			Versions: map[string]wave5MockPkgVersion{
+				"1.0.0": {
+					Version: "1.0.0",
+					OS:      []string{hostOS},
+					Files:   map[string]string{"index.js": "module.exports = 'compat';\n"},
+				},
+			},
+		},
+		"native-other": {
+			DistTags: map[string]string{"latest": "1.0.0"},
+			Versions: map[string]wave5MockPkgVersion{
+				"1.0.0": {
+					Version: "1.0.0",
+					OS:      []string{otherOS},
+					Files:   map[string]string{"index.js": "module.exports = 'other';\n"},
+				},
+			},
+		},
+	})
+
+	n1Home := filepath.Join(t.TempDir(), "n1-home")
+	projDir := t.TempDir()
+	isolateFullCLIEnv(t, n1Home, "http://127.0.0.1:1", reg.server.URL)
+
+	if err := project.WritePackageJSON(projDir, &project.PackageJSON{
+		Name:    "v1-migration-app",
+		Version: "1.0.0",
+		Dependencies: map[string]string{
+			"app-core": "^1.0.0",
+		},
+	}); err != nil {
+		t.Fatalf("write package.json: %v", err)
+	}
+
+	coreURL, coreIntegrity := reg.tarballInfo("app-core", "1.0.0")
+	v1LockContent := fmt.Sprintf(`lockfile_version = 1
+
+[root]
+name = "v1-migration-app"
+
+[root.dependencies]
+app-core = "^1.0.0"
+
+[root.resolved]
+app-core = "1.0.0"
+
+[[packages]]
+name = "app-core"
+version = "1.0.0"
+resolved = %q
+integrity = %q
+`, coreURL, coreIntegrity)
+	lockPath := filepath.Join(projDir, lockfile.LockfileName)
+	if err := os.WriteFile(lockPath, []byte(v1LockContent), 0o644); err != nil {
+		t.Fatalf("write legacy v1 n1.lock: %v", err)
+	}
+
+	// 1. `n1 install --frozen-lockfile` on v1 lockfile fails with guidance mentioning `n1 install`.
+	_, _, frozenErr := executeCmd(cli.Options{WorkDir: projDir}, "install", "--frozen-lockfile")
+	if !errors.Is(frozenErr, pkgmgr.ErrFrozenLockfile) {
+		t.Fatalf("expected ErrFrozenLockfile for v1 n1.lock with --frozen-lockfile, got %v", frozenErr)
+	}
+	if !errors.Is(frozenErr, lockfile.ErrUnsupportedVersion) {
+		t.Errorf("expected frozen v1 error to wrap lockfile.ErrUnsupportedVersion, got %v", frozenErr)
+	}
+	if !strings.Contains(frozenErr.Error(), "n1 install") {
+		t.Errorf("expected frozen v1 error to include guidance mentioning \"n1 install\", got %q", frozenErr.Error())
+	}
+	if reg.metaHits.Load() != 0 || reg.versionMetaHits.Load() != 0 || reg.tarballHits.Load() != 0 {
+		t.Errorf("expected 0 registry hits on frozen v1 failure, got meta=%d versionMeta=%d tarball=%d",
+			reg.metaHits.Load(), reg.versionMetaHits.Load(), reg.tarballHits.Load())
+	}
+	rawAfterFrozen, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("read n1.lock after frozen failure: %v", err)
+	}
+	if string(rawAfterFrozen) != v1LockContent {
+		t.Errorf("expected v1 n1.lock to remain untouched after --frozen-lockfile failure")
+	}
+
+	// 2. `n1 install` migrates v1 -> v2, emits migration notice once on stderr, and installs host optional.
+	installOut, installErr, err := executeCmd(cli.Options{WorkDir: projDir}, "install")
+	if err != nil {
+		t.Fatalf("n1 install migration from v1 failed: %v (stderr: %q)", err, installErr)
+	}
+	if installOut != "Installed 2 packages\n" {
+		t.Errorf("n1 install stdout = %q, want %q", installOut, "Installed 2 packages\n")
+	}
+	const wantNotice = "n1.lock was created by an older n1 (lockfile_version 1); regenerating it with optionalDependencies support"
+	if gotCount := strings.Count(installErr, wantNotice); gotCount != 1 {
+		t.Errorf("expected v1 migration notice exactly once on stderr, got count=%d in stderr:\n%s", gotCount, installErr)
+	}
+
+	lf, err := lockfile.Read(projDir)
+	if err != nil {
+		t.Fatalf("read regenerated v2 n1.lock: %v", err)
+	}
+	if lf.LockfileVersion != lockfile.CurrentVersion {
+		t.Errorf("regenerated lockfile_version = %d, want %d", lf.LockfileVersion, lockfile.CurrentVersion)
+	}
+	if len(lf.Packages) != 3 {
+		t.Errorf("regenerated lockfile package count = %d, want 3 (app-core + both platform optionals)", len(lf.Packages))
+	}
+	if _, err := os.Stat(filepath.Join(projDir, "node_modules", "native-compat", "index.js")); err != nil {
+		t.Errorf("expected host-compatible optional native-compat to be installed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(projDir, "node_modules", "native-other")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected host-incompatible optional native-other not to be installed, stat err: %v", err)
+	}
+
+	// 3. Subsequent `n1 install --frozen-lockfile` succeeds with no migration notice.
+	reg.resetCounts()
+	frozenOut2, frozenErr2, err := executeCmd(cli.Options{WorkDir: projDir}, "install", "--frozen-lockfile")
+	if err != nil {
+		t.Fatalf("n1 install --frozen-lockfile after migration failed: %v (stderr: %q)", err, frozenErr2)
+	}
+	if frozenOut2 != "Installed 2 packages (from n1.lock)\n" {
+		t.Errorf("post-migration frozen stdout = %q, want %q", frozenOut2, "Installed 2 packages (from n1.lock)\n")
+	}
+	if strings.Contains(frozenErr2, wantNotice) {
+		t.Errorf("unexpected v1 migration notice after v2 regeneration: %q", frozenErr2)
+	}
+}
+
+func TestAddRemovePreservesPackageJSONKeysAndOptionalDependencies(t *testing.T) {
+	reg := newWave5MockNPMRegistry(t, map[string]wave5MockPkgEntry{
+		"regular-pkg": {
+			DistTags: map[string]string{"latest": "1.0.0"},
+			Versions: map[string]wave5MockPkgVersion{
+				"1.0.0": {
+					Version: "1.0.0",
+					Files:   map[string]string{"index.js": "module.exports = 'regular';\n"},
+				},
+			},
+		},
+		"opt-promote": {
+			DistTags: map[string]string{"latest": "1.0.0"},
+			Versions: map[string]wave5MockPkgVersion{
+				"1.0.0": {
+					Version: "1.0.0",
+					Files:   map[string]string{"index.js": "module.exports = 'opt-promote';\n"},
+				},
+			},
+		},
+		"opt-dev": {
+			DistTags: map[string]string{"latest": "1.0.0"},
+			Versions: map[string]wave5MockPkgVersion{
+				"1.0.0": {
+					Version: "1.0.0",
+					Files:   map[string]string{"index.js": "module.exports = 'opt-dev';\n"},
+				},
+			},
+		},
+		"opt-remove": {
+			DistTags: map[string]string{"latest": "1.0.0"},
+			Versions: map[string]wave5MockPkgVersion{
+				"1.0.0": {
+					Version: "1.0.0",
+					Files:   map[string]string{"index.js": "module.exports = 'opt-remove';\n"},
+				},
+			},
+		},
+		"opt-keep": {
+			DistTags: map[string]string{"latest": "1.0.0"},
+			Versions: map[string]wave5MockPkgVersion{
+				"1.0.0": {
+					Version: "1.0.0",
+					Files:   map[string]string{"index.js": "module.exports = 'opt-keep';\n"},
+				},
+			},
+		},
+	})
+
+	n1Home := filepath.Join(t.TempDir(), "n1-home")
+	projDir := t.TempDir()
+	isolateFullCLIEnv(t, n1Home, "http://127.0.0.1:1", reg.server.URL)
+
+	initialPkgJSON := `{
+  "name": "preserve-keys-app",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./dist/index.js",
+    "./utils": "./dist/utils.js"
+  },
+  "peerDependencies": {
+    "react": "^18.0.0"
+  },
+  "optionalDependencies": {
+    "opt-promote": "^1.0.0",
+    "opt-dev": "^1.0.0",
+    "opt-remove": "^1.0.0",
+    "opt-keep": "^1.0.0"
+  }
+}
+`
+	pkgJSONPath := filepath.Join(projDir, project.PackageJSONFile)
+	if err := os.WriteFile(pkgJSONPath, []byte(initialPkgJSON), 0o644); err != nil {
+		t.Fatalf("write initial package.json: %v", err)
+	}
+
+	assertPreservedUnknownKeys := func(t *testing.T, phase string) {
+		t.Helper()
+		raw, err := os.ReadFile(pkgJSONPath)
+		if err != nil {
+			t.Fatalf("[%s] read package.json: %v", phase, err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("[%s] unmarshal raw package.json: %v", phase, err)
+		}
+		if gotType, ok := doc["type"].(string); !ok || gotType != "module" {
+			t.Errorf("[%s] package.json type = %#v, want \"module\"", phase, doc["type"])
+		}
+		exportsMap, ok := doc["exports"].(map[string]any)
+		if !ok || exportsMap["."] != "./dist/index.js" || exportsMap["./utils"] != "./dist/utils.js" {
+			t.Errorf("[%s] package.json exports = %#v, want preserved exports map", phase, doc["exports"])
+		}
+		peerMap, ok := doc["peerDependencies"].(map[string]any)
+		if !ok || peerMap["react"] != "^18.0.0" {
+			t.Errorf("[%s] package.json peerDependencies = %#v, want react=^18.0.0", phase, doc["peerDependencies"])
+		}
+	}
+
+	// 1. `n1 add regular-pkg` preserves unknown keys and all optionalDependencies.
+	addOut1, addErr1, err := executeCmd(cli.Options{WorkDir: projDir}, "add", "regular-pkg")
+	if err != nil {
+		t.Fatalf("n1 add regular-pkg failed: %v (stderr: %q)", err, addErr1)
+	}
+	if addOut1 != "Added regular-pkg@^1.0.0 (5 packages)\n" {
+		t.Errorf("n1 add regular-pkg stdout = %q, want %q", addOut1, "Added regular-pkg@^1.0.0 (5 packages)\n")
+	}
+	assertPreservedUnknownKeys(t, "after add regular-pkg")
+
+	// 2. `n1 add opt-promote` moves opt-promote from optionalDependencies to dependencies.
+	addOut2, addErr2, err := executeCmd(cli.Options{WorkDir: projDir}, "add", "opt-promote")
+	if err != nil {
+		t.Fatalf("n1 add opt-promote failed: %v (stderr: %q)", err, addErr2)
+	}
+	if addOut2 != "Added opt-promote@^1.0.0 (5 packages)\n" {
+		t.Errorf("n1 add opt-promote stdout = %q, want %q", addOut2, "Added opt-promote@^1.0.0 (5 packages)\n")
+	}
+	assertPreservedUnknownKeys(t, "after add opt-promote")
+
+	pkgAfterPromote, err := project.ReadPackageJSON(projDir)
+	if err != nil {
+		t.Fatalf("read package.json after promote: %v", err)
+	}
+	if pkgAfterPromote.Dependencies["opt-promote"] != "^1.0.0" {
+		t.Errorf("expected opt-promote in dependencies, got %v", pkgAfterPromote.Dependencies)
+	}
+	if _, stillOpt := pkgAfterPromote.OptionalDependencies["opt-promote"]; stillOpt {
+		t.Errorf("expected opt-promote to be removed from optionalDependencies, got %v", pkgAfterPromote.OptionalDependencies)
+	}
+
+	// 3. `n1 add -D opt-dev` moves opt-dev from optionalDependencies to devDependencies.
+	addOut3, addErr3, err := executeCmd(cli.Options{WorkDir: projDir}, "add", "-D", "opt-dev")
+	if err != nil {
+		t.Fatalf("n1 add -D opt-dev failed: %v (stderr: %q)", err, addErr3)
+	}
+	if addOut3 != "Added opt-dev@^1.0.0 (5 packages)\n" {
+		t.Errorf("n1 add -D opt-dev stdout = %q, want %q", addOut3, "Added opt-dev@^1.0.0 (5 packages)\n")
+	}
+	assertPreservedUnknownKeys(t, "after add -D opt-dev")
+
+	pkgAfterDev, err := project.ReadPackageJSON(projDir)
+	if err != nil {
+		t.Fatalf("read package.json after add -D: %v", err)
+	}
+	if pkgAfterDev.DevDependencies["opt-dev"] != "^1.0.0" {
+		t.Errorf("expected opt-dev in devDependencies, got %v", pkgAfterDev.DevDependencies)
+	}
+	if _, stillOpt := pkgAfterDev.OptionalDependencies["opt-dev"]; stillOpt {
+		t.Errorf("expected opt-dev to be removed from optionalDependencies, got %v", pkgAfterDev.OptionalDependencies)
+	}
+
+	// 4. `n1 remove opt-remove` removes a package listed only in optionalDependencies.
+	rmOut1, rmErr1, err := executeCmd(cli.Options{WorkDir: projDir}, "remove", "opt-remove")
+	if err != nil {
+		t.Fatalf("n1 remove opt-remove failed: %v (stderr: %q)", err, rmErr1)
+	}
+	if rmOut1 != "Removed opt-remove (4 packages remaining)\n" {
+		t.Errorf("n1 remove opt-remove stdout = %q, want %q", rmOut1, "Removed opt-remove (4 packages remaining)\n")
+	}
+	assertPreservedUnknownKeys(t, "after remove opt-remove")
+
+	pkgAfterRm1, err := project.ReadPackageJSON(projDir)
+	if err != nil {
+		t.Fatalf("read package.json after remove opt-remove: %v", err)
+	}
+	if _, exists := pkgAfterRm1.OptionalDependencies["opt-remove"]; exists {
+		t.Errorf("expected opt-remove to be removed from optionalDependencies, got %v", pkgAfterRm1.OptionalDependencies)
+	}
+	if pkgAfterRm1.OptionalDependencies["opt-keep"] != "^1.0.0" {
+		t.Errorf("expected opt-keep to remain in optionalDependencies, got %v", pkgAfterRm1.OptionalDependencies)
+	}
+	if _, statErr := os.Stat(filepath.Join(projDir, "node_modules", "opt-remove")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("expected node_modules/opt-remove to be deleted, stat err: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(projDir, "node_modules", "opt-keep", "index.js")); statErr != nil {
+		t.Errorf("expected node_modules/opt-keep to remain installed: %v", statErr)
+	}
+
+	// 5. `n1 rm opt-keep` removes the last optionalDependencies entry while preserving unknown keys.
+	rmOut2, rmErr2, err := executeCmd(cli.Options{WorkDir: projDir}, "rm", "opt-keep")
+	if err != nil {
+		t.Fatalf("n1 rm opt-keep failed: %v (stderr: %q)", err, rmErr2)
+	}
+	if rmOut2 != "Removed opt-keep (3 packages remaining)\n" {
+		t.Errorf("n1 rm opt-keep stdout = %q, want %q", rmOut2, "Removed opt-keep (3 packages remaining)\n")
+	}
+	assertPreservedUnknownKeys(t, "after rm opt-keep")
+
+	pkgAfterRm2, err := project.ReadPackageJSON(projDir)
+	if err != nil {
+		t.Fatalf("read package.json after rm opt-keep: %v", err)
+	}
+	if len(pkgAfterRm2.OptionalDependencies) != 0 {
+		t.Errorf("expected optionalDependencies to be empty, got %v", pkgAfterRm2.OptionalDependencies)
+	}
+
+	// 6. Removing an already-removed optional package returns ErrPackageNotInManifest.
+	_, _, rmMissingErr := executeCmd(cli.Options{WorkDir: projDir}, "remove", "opt-keep")
+	if !errors.Is(rmMissingErr, pkgmgr.ErrPackageNotInManifest) {
+		t.Errorf("expected ErrPackageNotInManifest for removed opt-keep, got %v", rmMissingErr)
+	}
+	assertPreservedUnknownKeys(t, "after failed remove")
+}
+
+func TestInstallInvalidLibcEnvLinux(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("N1_LIBC is only evaluated on Linux")
+	}
+
+	reg := newWave5MockNPMRegistry(t, map[string]wave5MockPkgEntry{
+		"demo-pkg": {
+			DistTags: map[string]string{"latest": "1.0.0"},
+			Versions: map[string]wave5MockPkgVersion{
+				"1.0.0": {
+					Version: "1.0.0",
+					Files:   map[string]string{"index.js": "module.exports = 'demo';\n"},
+				},
+			},
+		},
+	})
+
+	n1Home := filepath.Join(t.TempDir(), "n1-home")
+	projDir := t.TempDir()
+	isolateFullCLIEnv(t, n1Home, "http://127.0.0.1:1", reg.server.URL)
+	t.Setenv(platform.EnvLibc, "invalid")
+
+	if err := project.WritePackageJSON(projDir, &project.PackageJSON{
+		Name:    "invalid-libc-app",
+		Version: "1.0.0",
+		Dependencies: map[string]string{
+			"demo-pkg": "^1.0.0",
+		},
+	}); err != nil {
+		t.Fatalf("write package.json: %v", err)
+	}
+
+	_, _, err := executeCmd(cli.Options{WorkDir: projDir}, "install")
+	if err == nil {
+		t.Fatal("expected n1 install to fail with N1_LIBC=invalid, got nil")
+	}
+	if !errors.Is(err, platform.ErrInvalidLibc) {
+		t.Errorf("expected error wrapping platform.ErrInvalidLibc, got %v", err)
+	}
+	if !strings.Contains(err.Error(), platform.EnvLibc) || !strings.Contains(err.Error(), "invalid") {
+		t.Errorf("expected error message to mention %s and invalid value, got %q", platform.EnvLibc, err.Error())
+	}
+	if reg.metaHits.Load() != 0 || reg.versionMetaHits.Load() != 0 || reg.tarballHits.Load() != 0 {
+		t.Errorf("expected 0 registry hits when N1_LIBC is invalid, got meta=%d versionMeta=%d tarball=%d",
+			reg.metaHits.Load(), reg.versionMetaHits.Load(), reg.tarballHits.Load())
+	}
+
+	// Also verify `n1 list` with root optionalDependencies and a v2 lockfile surfaces ErrInvalidLibc cleanly.
+	optProjDir := t.TempDir()
+	if err := project.WritePackageJSON(optProjDir, &project.PackageJSON{
+		Name:    "invalid-libc-list",
+		Version: "1.0.0",
+		OptionalDependencies: map[string]string{
+			"opt-pkg": "^1.0.0",
+		},
+	}); err != nil {
+		t.Fatalf("write opt package.json: %v", err)
+	}
+	if err := lockfile.Write(optProjDir, &lockfile.Lockfile{
+		LockfileVersion: lockfile.CurrentVersion,
+		Root: lockfile.Root{
+			Name:                 "invalid-libc-list",
+			OptionalDependencies: map[string]string{"opt-pkg": "^1.0.0"},
+			Resolved:             map[string]string{"opt-pkg": "1.0.0"},
+		},
+		Packages: []lockfile.Package{
+			{
+				Name:      "opt-pkg",
+				Version:   "1.0.0",
+				Resolved:  "https://example.invalid/opt-pkg-1.0.0.tgz",
+				Integrity: "sha512-optpkg",
+				Optional:  true,
+				OS:        []string{"linux"},
+				Libc:      []string{"glibc"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("write opt v2 n1.lock: %v", err)
+	}
+	_, _, listErr := executeCmd(cli.Options{WorkDir: optProjDir}, "list")
+	if !errors.Is(listErr, platform.ErrInvalidLibc) {
+		t.Errorf("expected n1 list with N1_LIBC=invalid to wrap platform.ErrInvalidLibc, got %v", listErr)
+	}
 }

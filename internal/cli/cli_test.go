@@ -3887,7 +3887,7 @@ func TestFullMVPBinaryE2E(t *testing.T) {
 	if ephOut != wantEphOut {
 		t.Errorf("n1x ephemeral-cli@1.0.0 stdout = %q, want %q", ephOut, wantEphOut)
 	}
-	readyMarker := filepath.Join(n1Home, "cache", "x", "ephemeral-cli@1.0.0", ".n1x-ready")
+	readyMarker := filepath.Join(n1Home, "cache", "x", "ephemeral-cli@1.0.0", ".n1x-ready.v2")
 	if _, err := os.Stat(readyMarker); err != nil {
 		t.Errorf("expected ephemeral x cache ready marker %s to exist: %v", readyMarker, err)
 	}
