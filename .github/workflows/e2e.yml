@@ -1,0 +1,475 @@
+name: E2E (Real Registry)
+
+on:
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e-linux:
+    name: E2E Linux (tsx, global, musl, vite, biome)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build n1 and set up Node.js 22
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          N1_HOME="${RUNNER_TEMP}/e2e-home"
+          mkdir -p "${N1_HOME}/bin"
+
+          CGO_ENABLED=0 go build -trimpath -o "${N1_HOME}/bin/n1" ./cmd/n1
+
+          export N1_HOME
+          export PATH="${N1_HOME}/bin:${PATH}"
+          echo "N1_HOME=${N1_HOME}" >> "${GITHUB_ENV}"
+          echo "${N1_HOME}/bin" >> "${GITHUB_PATH}"
+
+          n1 setup --no-modify-path
+          n1 node use -g 22
+
+          echo "n1 binary: $(command -v n1)"
+          echo "n1x shim: $(command -v n1x)"
+          echo "node shim: $(command -v node)"
+          node --version
+
+      - name: "E2E: Project tsx and @esbuild platform filtering"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          proj_dir="${RUNNER_TEMP}/tsx-proj"
+          mkdir -p "${proj_dir}"
+          cd "${proj_dir}"
+
+          n1 init
+          n1 add tsx
+
+          printf 'const msg: string = "ok"; console.log(msg);\n' > a.ts
+
+          out_n1x="$(n1x tsx a.ts)"
+          echo "n1x tsx a.ts -> ${out_n1x}"
+          if [ "${out_n1x}" != "ok" ]; then
+            echo "::error::Expected 'ok' from 'n1x tsx a.ts', got '${out_n1x}'" >&2
+            exit 1
+          fi
+
+          out_bin="$(./node_modules/.bin/tsx a.ts)"
+          echo "./node_modules/.bin/tsx a.ts -> ${out_bin}"
+          if [ "${out_bin}" != "ok" ]; then
+            echo "::error::Expected 'ok' from './node_modules/.bin/tsx a.ts', got '${out_bin}'" >&2
+            exit 1
+          fi
+
+          if [ ! -d "node_modules/@esbuild" ]; then
+            echo "::error::Expected directory node_modules/@esbuild to exist" >&2
+            exit 1
+          fi
+
+          esbuild_entries="$(LC_ALL=C ls -1A node_modules/@esbuild)"
+          echo "node_modules/@esbuild entries:"
+          echo "${esbuild_entries}"
+          if [ "${esbuild_entries}" != "linux-x64" ] || [ ! -d "node_modules/@esbuild/linux-x64" ]; then
+            echo "::error::Expected node_modules/@esbuild to contain only 'linux-x64', got: ${esbuild_entries}" >&2
+            exit 1
+          fi
+
+          if ! grep -q '^lockfile_version = 2$' n1.lock; then
+            echo "::error::Expected n1.lock to declare lockfile_version = 2" >&2
+            exit 1
+          fi
+
+          artifact_dir="${RUNNER_TEMP}/lock-artifact"
+          mkdir -p "${artifact_dir}"
+          cp package.json n1.lock "${artifact_dir}/"
+
+      - name: Upload Linux-generated tsx lockfile
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-tsx-lockfile
+          path: ${{ runner.temp }}/lock-artifact
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: "E2E: Global package management (-g tsx)"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          outside_dir="${RUNNER_TEMP}/outside"
+          mkdir -p "${outside_dir}"
+          cd "${outside_dir}"
+
+          n1 add -g tsx
+
+          tsx_path="$(command -v tsx)"
+          echo "global tsx binary: ${tsx_path}"
+          if [ "${tsx_path}" != "${N1_HOME}/bin/tsx" ]; then
+            echo "::error::Expected global tsx at '${N1_HOME}/bin/tsx', got '${tsx_path}'" >&2
+            exit 1
+          fi
+
+          out_global="$(tsx "${RUNNER_TEMP}/tsx-proj/a.ts")"
+          echo "global tsx -> ${out_global}"
+          if [ "${out_global}" != "ok" ]; then
+            echo "::error::Expected 'ok' from global 'tsx', got '${out_global}'" >&2
+            exit 1
+          fi
+
+          list_out="$(n1 list -g)"
+          echo "${list_out}"
+          if ! printf '%s\n' "${list_out}" | grep -qF 'tsx'; then
+            echo "::error::Expected 'n1 list -g' to mention 'tsx'" >&2
+            exit 1
+          fi
+
+          n1 remove -g tsx
+
+          list_after="$(n1 list -g)"
+          echo "${list_after}"
+          if ! printf '%s\n' "${list_after}" | grep -qF '(none)'; then
+            echo "::error::Expected 'n1 list -g' to show '(none)' after removal" >&2
+            exit 1
+          fi
+
+      - name: "E2E: N1_LIBC=musl optional binary selection (rollup)"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          musl_dir="${RUNNER_TEMP}/musl-proj"
+          mkdir -p "${musl_dir}"
+          cd "${musl_dir}"
+
+          N1_LIBC=musl n1 init
+          N1_LIBC=musl n1 add rollup
+
+          ls -la node_modules/@rollup
+
+          if [ ! -d "node_modules/@rollup/rollup-linux-x64-musl" ]; then
+            echo "::error::Expected node_modules/@rollup/rollup-linux-x64-musl to exist" >&2
+            exit 1
+          fi
+          if [ -e "node_modules/@rollup/rollup-linux-x64-gnu" ]; then
+            echo "::error::Expected node_modules/@rollup/rollup-linux-x64-gnu to NOT exist" >&2
+            exit 1
+          fi
+
+      - name: "E2E: vite and @biomejs/biome"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          tools_dir="${RUNNER_TEMP}/tools-proj"
+          mkdir -p "${tools_dir}"
+          cd "${tools_dir}"
+
+          n1 init
+          n1 add vite
+          n1 add -D @biomejs/biome
+
+          vite_ver="$(n1x vite --version)"
+          echo "vite version: ${vite_ver}"
+          if [ -z "${vite_ver}" ]; then
+            echo "::error::Expected non-empty output from 'n1x vite --version'" >&2
+            exit 1
+          fi
+
+          biome_ver="$(n1x biome --version)"
+          echo "biome version: ${biome_ver}"
+          if [ -z "${biome_ver}" ]; then
+            echo "::error::Expected non-empty output from 'n1x biome --version'" >&2
+            exit 1
+          fi
+
+  e2e-cross-platform:
+    name: E2E Cross-Platform (${{ matrix.os }})
+    needs: [e2e-linux]
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Download Linux-generated tsx lockfile
+        uses: actions/download-artifact@v8
+        with:
+          name: e2e-tsx-lockfile
+          path: ${{ runner.temp }}/cross-proj
+
+      - name: Run cross-platform E2E (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          N1_HOME="${RUNNER_TEMP}/e2e-home"
+          mkdir -p "${N1_HOME}/bin"
+
+          CGO_ENABLED=0 go build -trimpath -o "${N1_HOME}/bin/n1" ./cmd/n1
+
+          export N1_HOME
+          export PATH="${N1_HOME}/bin:${PATH}"
+
+          n1 setup --no-modify-path
+          n1 node use -g 22
+
+          echo "n1 binary: $(command -v n1)"
+          echo "node shim: $(command -v node)"
+          node --version
+
+          cross_proj="${RUNNER_TEMP}/cross-proj"
+          if [ ! -f "${cross_proj}/package.json" ] || [ ! -f "${cross_proj}/n1.lock" ]; then
+            echo "::error::Expected package.json and n1.lock in ${cross_proj}" >&2
+            ls -la "${cross_proj}" || true
+            exit 1
+          fi
+
+          cd "${cross_proj}"
+          n1 install --frozen-lockfile
+
+          printf 'const msg: string = "ok"; console.log(msg);\n' > a.ts
+
+          out_n1x="$(n1x tsx a.ts)"
+          echo "n1x tsx a.ts -> ${out_n1x}"
+          if [ "${out_n1x}" != "ok" ]; then
+            echo "::error::Expected 'ok' from 'n1x tsx a.ts', got '${out_n1x}'" >&2
+            exit 1
+          fi
+
+          goarch="$(go env GOARCH)"
+          case "${goarch}" in
+            arm64) expected_esbuild="darwin-arm64" ;;
+            amd64) expected_esbuild="darwin-x64" ;;
+            *)
+              echo "::error::Unsupported macOS GOARCH: ${goarch}" >&2
+              exit 1
+              ;;
+          esac
+
+          if [ ! -d "node_modules/@esbuild" ]; then
+            echo "::error::Expected directory node_modules/@esbuild to exist" >&2
+            exit 1
+          fi
+
+          esbuild_entries="$(LC_ALL=C ls -1A node_modules/@esbuild)"
+          echo "node_modules/@esbuild entries:"
+          echo "${esbuild_entries}"
+          if [ "${esbuild_entries}" != "${expected_esbuild}" ] || [ ! -d "node_modules/@esbuild/${expected_esbuild}" ]; then
+            echo "::error::Expected node_modules/@esbuild to contain only '${expected_esbuild}', got: ${esbuild_entries}" >&2
+            exit 1
+          fi
+          if [ -e "node_modules/@esbuild/linux-x64" ]; then
+            echo "::error::Unexpected linux-x64 binary found in node_modules/@esbuild" >&2
+            exit 1
+          fi
+
+          outside_dir="${RUNNER_TEMP}/outside"
+          mkdir -p "${outside_dir}"
+          cd "${outside_dir}"
+
+          n1 add -g tsx
+
+          tsx_path="$(command -v tsx)"
+          echo "global tsx binary: ${tsx_path}"
+          if [ "${tsx_path}" != "${N1_HOME}/bin/tsx" ]; then
+            echo "::error::Expected global tsx at '${N1_HOME}/bin/tsx', got '${tsx_path}'" >&2
+            exit 1
+          fi
+
+          out_global="$(tsx "${cross_proj}/a.ts")"
+          echo "global tsx -> ${out_global}"
+          if [ "${out_global}" != "ok" ]; then
+            echo "::error::Expected 'ok' from global 'tsx', got '${out_global}'" >&2
+            exit 1
+          fi
+
+          list_out="$(n1 list -g)"
+          echo "${list_out}"
+          if ! printf '%s\n' "${list_out}" | grep -qF 'tsx'; then
+            echo "::error::Expected 'n1 list -g' to mention 'tsx'" >&2
+            exit 1
+          fi
+
+          n1 remove -g tsx
+
+          list_after="$(n1 list -g)"
+          echo "${list_after}"
+          if ! printf '%s\n' "${list_after}" | grep -qF '(none)'; then
+            echo "::error::Expected 'n1 list -g' to show '(none)' after removal" >&2
+            exit 1
+          fi
+
+      - name: Run cross-platform E2E (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          $n1Home = Join-Path $env:RUNNER_TEMP "e2e-home"
+          $binDir = Join-Path $n1Home "bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+
+          $env:CGO_ENABLED = "0"
+          & go build -trimpath -o (Join-Path $binDir "n1.exe") ./cmd/n1
+          if ($LASTEXITCODE -ne 0) {
+            throw "go build failed with exit code $LASTEXITCODE"
+          }
+
+          $env:N1_HOME = $n1Home
+          $env:Path = "$binDir;$env:Path"
+
+          & n1 setup --no-modify-path
+          if ($LASTEXITCODE -ne 0) {
+            throw "n1 setup --no-modify-path failed with exit code $LASTEXITCODE"
+          }
+
+          & n1 node use -g 22
+          if ($LASTEXITCODE -ne 0) {
+            throw "n1 node use -g 22 failed with exit code $LASTEXITCODE"
+          }
+
+          Write-Host "n1 binary: $((Get-Command n1).Source)"
+          Write-Host "node shim: $((Get-Command node).Source)"
+          & node --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "node --version failed with exit code $LASTEXITCODE"
+          }
+
+          $crossProj = Join-Path $env:RUNNER_TEMP "cross-proj"
+          if (-not (Test-Path (Join-Path $crossProj "package.json"))) {
+            throw "Expected package.json in $crossProj"
+          }
+          if (-not (Test-Path (Join-Path $crossProj "n1.lock"))) {
+            throw "Expected n1.lock in $crossProj"
+          }
+
+          $tsFile = Join-Path $crossProj "a.ts"
+
+          Push-Location $crossProj
+          try {
+            & n1 install --frozen-lockfile
+            if ($LASTEXITCODE -ne 0) {
+              throw "n1 install --frozen-lockfile failed with exit code $LASTEXITCODE"
+            }
+
+            [System.IO.File]::WriteAllText($tsFile, "const msg: string = `"ok`"; console.log(msg);`n", [System.Text.UTF8Encoding]::new($false))
+
+            $outN1x = (& n1x tsx a.ts | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) {
+              throw "n1x tsx a.ts failed with exit code $LASTEXITCODE"
+            }
+            Write-Host "n1x tsx a.ts -> $outN1x"
+            if ($outN1x -ne "ok") {
+              throw "Expected 'ok' from 'n1x tsx a.ts', got '$outN1x'"
+            }
+
+            $goarch = (& go env GOARCH | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) {
+              throw "go env GOARCH failed with exit code $LASTEXITCODE"
+            }
+            $expectedEsbuild = switch ($goarch) {
+              "amd64" { "win32-x64" }
+              "arm64" { "win32-arm64" }
+              default { throw "Unsupported Windows GOARCH: $goarch" }
+            }
+
+            $esbuildDir = Join-Path $crossProj "node_modules\@esbuild"
+            if (-not (Test-Path $esbuildDir)) {
+              throw "Expected directory not found: $esbuildDir"
+            }
+            $entries = @(Get-ChildItem -Force -Path $esbuildDir | Select-Object -ExpandProperty Name)
+            Write-Host "node_modules\@esbuild entries: $($entries -join ', ')"
+            if ($entries.Count -ne 1 -or $entries[0] -cne $expectedEsbuild -or -not (Test-Path -PathType Container (Join-Path $esbuildDir $expectedEsbuild))) {
+              throw "Expected node_modules\@esbuild to contain only directory '$expectedEsbuild', got: $($entries -join ', ')"
+            }
+            if (Test-Path (Join-Path $esbuildDir "linux-x64")) {
+              throw "Unexpected linux-x64 binary found in node_modules\@esbuild"
+            }
+          } finally {
+            Pop-Location
+          }
+
+          $outsideDir = Join-Path $env:RUNNER_TEMP "outside"
+          New-Item -ItemType Directory -Force -Path $outsideDir | Out-Null
+
+          Push-Location $outsideDir
+          try {
+            & n1 add -g tsx
+            if ($LASTEXITCODE -ne 0) {
+              throw "n1 add -g tsx failed with exit code $LASTEXITCODE"
+            }
+
+            $tsxSource = [System.IO.Path]::GetFullPath((Get-Command tsx.cmd).Source)
+            $expectedTsxSource = [System.IO.Path]::GetFullPath((Join-Path $binDir "tsx.cmd"))
+            Write-Host "global tsx.cmd: $tsxSource"
+            if ($tsxSource -ne $expectedTsxSource) {
+              throw "Expected global tsx.cmd at '$expectedTsxSource', got '$tsxSource'"
+            }
+
+            $outGlobal = (& tsx.cmd $tsFile | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) {
+              throw "tsx.cmd failed with exit code $LASTEXITCODE"
+            }
+            Write-Host "global tsx.cmd -> $outGlobal"
+            if ($outGlobal -ne "ok") {
+              throw "Expected 'ok' from global 'tsx.cmd', got '$outGlobal'"
+            }
+
+            $listOut = (& n1 list -g | Out-String)
+            if ($LASTEXITCODE -ne 0) {
+              throw "n1 list -g failed with exit code $LASTEXITCODE"
+            }
+            Write-Host $listOut
+            if ($listOut -notmatch "tsx") {
+              throw "Expected 'n1 list -g' to mention 'tsx'"
+            }
+
+            & n1 remove -g tsx
+            if ($LASTEXITCODE -ne 0) {
+              throw "n1 remove -g tsx failed with exit code $LASTEXITCODE"
+            }
+
+            $listAfter = (& n1 list -g | Out-String)
+            if ($LASTEXITCODE -ne 0) {
+              throw "n1 list -g after removal failed with exit code $LASTEXITCODE"
+            }
+            Write-Host $listAfter
+            if ($listAfter -notmatch "\(none\)") {
+              throw "Expected 'n1 list -g' to show '(none)' after removal"
+            }
+          } finally {
+            Pop-Location
+          }

@@ -18,7 +18,7 @@
 ## 未着手 (Todo)
 
 - [ ] **CI/CD Phase 2（将来拡張候補）**: GHCR Docker イメージ公開、Docker 実環境 E2E ワークフロー（`e2e.yml`）、Homebrew Tap / Scoop / Winget 配布
-- [ ] **本体 Phase 2（将来拡張候補）**: `optionalDependencies` OS/CPU フィルタ、`StrictLinker` (pnpm 型)、Workspaces、`.npmrc` 認証、ライフサイクルスクリプト明示実行など
+- [ ] **本体 Phase 3（将来拡張候補）**: `StrictLinker` (pnpm 型)、Workspaces、`.npmrc` 認証、`peerDependencies` 自動解決、ライフサイクルスクリプト明示実行など（`optionalDependencies` の `os`/`cpu`/`libc` フィルタは Phase 2 追加仕様として `SPEC_PHASE2.md` §6 で設計済み）
 
 ## 完了 (Done)
 
@@ -45,5 +45,7 @@
 - [x] GitHub Actions `release.yml` 初回稼働確認（`v0.1.0-rc.1` プレリリース公開・実環境ワンライナーインストール疎通確認、および初回正式リリース `v0.1.0` タグ公開完了 — **CI/CD Phase 1 全工程完了**） (2026-12-08)
 - [x] プロジェクト外枠・OSS 運用基盤整備（`CONTRIBUTING.md`, `CONTRIBUTING_JA.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `.github/ISSUE_TEMPLATE/*`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/release.yml`, `.gitignore` 作成、および `README{,_JA}.md`・`.agent/{RULE,MEMORY}.md` 同期・検証完了） (2026-12-08)
 - [x] CLI コマンド整理（ブランチ `refactor/cli-node-namespace`: Node.js 管理を `n1 node use` / `n1 node list` / `n1 node install` に統一、旧 `n1 use` を Phase 2 廃止予定の非推奨エイリアス化、トップレベル `n1 list`/`ls` をプロジェクト直接依存パッケージ一覧に変更、仕様書・README・テスト・6 ターゲットビルド検証完了） (2026-12-10)
-- [x] 最新 LTS フォールバック時の自動グローバルデフォルト設定パッチ（ブランチ `feat/auto-default-lts`: `EnsureActive` の初回 `SourceLatestLTS` フォールバック成功時に `~/.n1/default-version` へ自動保存＋初回のみ `stderr` 案内出力、2回目以降はオフライン無音解決、テスト・ドキュメント・Docker 実機確認完了） (2026-12-10)
-- [x] Hotfix: Go `1.27.5` セキュリティ更新（ブランチ `hotfix/go-1.27.5-security`: `go.mod` / `Dockerfile` を `go 1.27.5` へ引き上げ、`govulncheck` で検知された Go 1.27.4 標準ライブラリ脆弱性 4 件 `GO-2026-7052` / `GO-2026-7051` / `GO-2026-7049` / `GO-2026-7038` を解消） (2026-12-11)
+- [x] 最新 LTS フォールバック時の自動グローバルデフォルト設定パッチ（ブランチ `feat/auto-default-lts` / `v0.2.1`: `EnsureActive` の初回 `SourceLatestLTS` フォールバック成功時に `~/.n1/default-version` へ自動保存＋初回のみ `stderr` 案内出力、2回目以降はオフライン無音解決、テスト・ドキュメント・Docker 実機確認完了） (2026-12-10)
+- [x] Phase 2 機能実装（ブランチ `feat/phase2`: `n1 upgrade [version] [--check]` 自己アップデート、`n1 add/remove/list -g` 隔離型グローバルパッケージ管理、`n1 node uninstall` オフライン削除＋アクティブ/デフォルト保護＋`--force`、旧トップレベル `n1 use` 完全廃止、実バイナリ自己置換統合テスト含む全14内部パッケージテスト・6ターゲットビルド・`docker build -t n1-test .` 再ビルド＆Docker 実環境 E2E 通過） (2026-12-10)
+- [x] Hotfix: Go `1.27.5` セキュリティ更新（ブランチ `hotfix/go-1.27.5-security` / `v0.2.2`: `go.mod` / `Dockerfile` を `go 1.27.5` へ引き上げ、`govulncheck` で検知された Go 1.27.4 標準ライブラリ脆弱性 4 件 `GO-2026-7052` / `GO-2026-7051` / `GO-2026-7049` / `GO-2026-7038` を解消） (2026-12-11)
+- [x] Phase 2 追加機能（Wave 5・ブランチ `feat/phase2`）: `optionalDependencies`（`os`/`cpu`/`libc` フィルタ、`internal/platform` 新設、`FetchVersionMeta` キャッシュ、`n1.lock` v2 クロスプラットフォーム対応、`package.json` 未知キー保持、`n1x` `.n1x-ready.v2` 再構築、`n1 list` `OptionalDependencies:` 表示）＋マージ前 3 OS 実レジストリ E2E ワークフロー（`.github/workflows/e2e.yml`）実装・1対1レビュー・独立テスト（全 15 パッケージ PASS）・`govulncheck` 0件・`docker build -t n1-test .` 再ビルド＆Docker 実機 E2E（`tsx`/`esbuild`/`vite`/`@biomejs/biome`/`N1_LIBC=musl rollup`/v1→v2移行）通過 (2026-12-14)

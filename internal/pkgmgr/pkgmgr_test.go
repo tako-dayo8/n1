@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -23,18 +24,24 @@ import (
 	"github.com/tako-dayo8/n1/internal/config"
 	"github.com/tako-dayo8/n1/internal/lockfile"
 	"github.com/tako-dayo8/n1/internal/pkgmgr"
+	"github.com/tako-dayo8/n1/internal/platform"
 	"github.com/tako-dayo8/n1/internal/project"
 	"github.com/tako-dayo8/n1/internal/registry"
 	"github.com/tako-dayo8/n1/internal/store"
 )
 
 type mockVersionSpec struct {
-	Version       string
-	Dependencies  map[string]string
-	Bin           any // string or map[string]string
-	Files         map[string]string
-	TamperTarball bool
-	TarballStatus int
+	Version              string
+	Dependencies         map[string]string
+	OptionalDependencies map[string]string
+	OS                   []string
+	CPU                  []string
+	Libc                 []string
+	OmitLibcInPackument  bool
+	Bin                  any // string or map[string]string
+	Files                map[string]string
+	TamperTarball        bool
+	TarballStatus        int
 }
 
 type mockPkgEntry struct {
@@ -55,17 +62,20 @@ type mockNPMRegistry struct {
 	packages map[string]mockPkgEntry
 	tarballs map[string]builtTarball // "<name>@<version>" -> tarball
 
-	metaHits    atomic.Int64
-	tarballHits atomic.Int64
+	tarballDownloads map[string]int // "<name>@<version>" -> download count (guarded by mu)
+	metaHits         atomic.Int64
+	versionMetaHits  atomic.Int64
+	tarballHits      atomic.Int64
 }
 
 func newMockNPMRegistry(t *testing.T, pkgs map[string]mockPkgEntry) *mockNPMRegistry {
 	t.Helper()
 
 	r := &mockNPMRegistry{
-		t:        t,
-		packages: make(map[string]mockPkgEntry, len(pkgs)),
-		tarballs: make(map[string]builtTarball),
+		t:                t,
+		packages:         make(map[string]mockPkgEntry, len(pkgs)),
+		tarballs:         make(map[string]builtTarball),
+		tarballDownloads: make(map[string]int),
 	}
 
 	for name, entry := range pkgs {
@@ -100,7 +110,17 @@ func newMockNPMRegistry(t *testing.T, pkgs map[string]mockPkgEntry) *mockNPMRegi
 
 func (r *mockNPMRegistry) resetCounts() {
 	r.metaHits.Store(0)
+	r.versionMetaHits.Store(0)
 	r.tarballHits.Store(0)
+	r.mu.Lock()
+	clear(r.tarballDownloads)
+	r.mu.Unlock()
+}
+
+func (r *mockNPMRegistry) tarballDownloadCount(pkgKey string) int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.tarballDownloads[pkgKey]
 }
 
 func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
@@ -121,10 +141,14 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		pkgName := config.DecodePackageName(encodedName)
 		ver := strings.TrimSuffix(fileName, ".tgz")
+		pkgKey := pkgName + "@" + ver
 
-		r.mu.RLock()
-		tb, ok := r.tarballs[pkgName+"@"+ver]
-		r.mu.RUnlock()
+		r.mu.Lock()
+		tb, ok := r.tarballs[pkgKey]
+		if ok {
+			r.tarballDownloads[pkgKey]++
+		}
+		r.mu.Unlock()
 		if !ok {
 			http.NotFound(w, req)
 			return
@@ -144,8 +168,19 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	pkgName := strings.TrimPrefix(req.URL.Path, "/")
-	if strings.HasPrefix(pkgName, "@") && !strings.Contains(req.URL.EscapedPath(), "%2f") && !strings.Contains(req.URL.EscapedPath(), "%2F") {
+	escaped := strings.TrimPrefix(req.URL.EscapedPath(), "/")
+	encodedPkg, encodedVer, hasVer := strings.Cut(escaped, "/")
+	if hasVer && strings.Contains(encodedVer, "/") {
+		http.NotFound(w, req)
+		return
+	}
+
+	pkgName, err := url.PathUnescape(encodedPkg)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("invalid package path %q: %v", escaped, err), http.StatusBadRequest)
+		return
+	}
+	if strings.HasPrefix(pkgName, "@") && !strings.Contains(encodedPkg, "%2f") && !strings.Contains(encodedPkg, "%2F") {
 		http.Error(w, fmt.Sprintf("scoped package path %q must encode slash as %%2f", req.URL.EscapedPath()), http.StatusBadRequest)
 		return
 	}
@@ -158,28 +193,93 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	etag := fmt.Sprintf(`"mock-%s"`, config.EncodePackageName(pkgName))
-	if req.Header.Get("If-None-Match") == etag {
-		w.Header().Set("ETag", etag)
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-
 	type rawDist struct {
 		Tarball   string `json:"tarball"`
 		Integrity string `json:"integrity"`
 	}
 	type rawVersion struct {
-		Name         string            `json:"name"`
-		Version      string            `json:"version"`
-		Dependencies map[string]string `json:"dependencies,omitempty"`
-		Bin          any               `json:"bin,omitempty"`
-		Dist         rawDist           `json:"dist"`
+		Name                 string            `json:"name"`
+		Version              string            `json:"version"`
+		Dependencies         map[string]string `json:"dependencies,omitempty"`
+		OptionalDependencies map[string]string `json:"optionalDependencies,omitempty"`
+		OS                   []string          `json:"os,omitempty"`
+		CPU                  []string          `json:"cpu,omitempty"`
+		Libc                 []string          `json:"libc,omitempty"`
+		Bin                  any               `json:"bin,omitempty"`
+		Dist                 rawDist           `json:"dist"`
 	}
 	type rawMeta struct {
 		Name     string                `json:"name"`
 		DistTags map[string]string     `json:"dist-tags,omitempty"`
 		Versions map[string]rawVersion `json:"versions"`
+	}
+
+	buildRawVersion := func(v string, spec mockVersionSpec, forPackument bool) rawVersion {
+		r.mu.RLock()
+		tb := r.tarballs[pkgName+"@"+v]
+		r.mu.RUnlock()
+		tarballURL := fmt.Sprintf("%s/tarballs/%s/%s.tgz", r.server.URL, config.EncodePackageName(pkgName), v)
+		libc := spec.Libc
+		if forPackument && spec.OmitLibcInPackument {
+			libc = nil
+		}
+		return rawVersion{
+			Name:                 pkgName,
+			Version:              v,
+			Dependencies:         spec.Dependencies,
+			OptionalDependencies: spec.OptionalDependencies,
+			OS:                   spec.OS,
+			CPU:                  spec.CPU,
+			Libc:                 libc,
+			Bin:                  spec.Bin,
+			Dist: rawDist{
+				Tarball:   tarballURL,
+				Integrity: tb.integrity,
+			},
+		}
+	}
+
+	if hasVer {
+		r.versionMetaHits.Add(1)
+		wantVer, err := url.PathUnescape(encodedVer)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("invalid version path %q: %v", encodedVer, err), http.StatusBadRequest)
+			return
+		}
+		var foundSpec mockVersionSpec
+		var foundVer string
+		found := false
+		for ver, spec := range entry.Versions {
+			v := spec.Version
+			if v == "" {
+				v = ver
+			}
+			if v == wantVer {
+				foundSpec = spec
+				foundVer = v
+				found = true
+				break
+			}
+		}
+		if !found {
+			http.NotFound(w, req)
+			return
+		}
+		payload, err := json.Marshal(buildRawVersion(foundVer, foundSpec, false))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(payload)
+		return
+	}
+
+	etag := fmt.Sprintf(`"mock-%s"`, config.EncodePackageName(pkgName))
+	if req.Header.Get("If-None-Match") == etag {
+		w.Header().Set("ETag", etag)
+		w.WriteHeader(http.StatusNotModified)
+		return
 	}
 
 	meta := rawMeta{
@@ -192,18 +292,7 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 		if v == "" {
 			v = ver
 		}
-		tb := r.tarballs[pkgName+"@"+v]
-		tarballURL := fmt.Sprintf("%s/tarballs/%s/%s.tgz", r.server.URL, config.EncodePackageName(pkgName), v)
-		meta.Versions[v] = rawVersion{
-			Name:         pkgName,
-			Version:      v,
-			Dependencies: spec.Dependencies,
-			Bin:          spec.Bin,
-			Dist: rawDist{
-				Tarball:   tarballURL,
-				Integrity: tb.integrity,
-			},
-		}
+		meta.Versions[v] = buildRawVersion(v, spec, true)
 	}
 
 	payload, err := json.Marshal(meta)
@@ -1058,5 +1147,857 @@ func TestManagerRemove(t *testing.T) {
 	}
 	if !lf.MatchesManifest(pkg) {
 		t.Error("expected empty n1.lock to match empty package.json")
+	}
+}
+
+func TestManagerOptionalDependenciesMultiHostAndFrozenCrossPlatform(t *testing.T) {
+	const ver = "0.28.2"
+
+	allPlatformPkgs := []string{
+		"@esbuild/linux-x64",
+		"@esbuild/linux-x64-musl",
+		"@esbuild/darwin-arm64",
+		"@esbuild/win32-x64",
+	}
+
+	reg := newMockNPMRegistry(t, map[string]mockPkgEntry{
+		"esbuild": {
+			DistTags: map[string]string{"latest": ver},
+			Versions: map[string]mockVersionSpec{
+				ver: {
+					Version: ver,
+					OptionalDependencies: map[string]string{
+						"@esbuild/linux-x64":      ver,
+						"@esbuild/linux-x64-musl": ver,
+						"@esbuild/darwin-arm64":   ver,
+						"@esbuild/win32-x64":      ver,
+					},
+					Bin: map[string]string{"esbuild": "bin/esbuild.js"},
+					Files: map[string]string{
+						"bin/esbuild.js": "#!/usr/bin/env node\nconsole.log('esbuild');\n",
+					},
+				},
+			},
+		},
+		"@esbuild/linux-x64": {
+			DistTags: map[string]string{"latest": ver},
+			Versions: map[string]mockVersionSpec{
+				ver: {
+					Version:             ver,
+					OS:                  []string{"linux"},
+					CPU:                 []string{"x64"},
+					Libc:                []string{"glibc"},
+					OmitLibcInPackument: true,
+					Files:               map[string]string{"platform.txt": "linux-x64-glibc\n"},
+				},
+			},
+		},
+		"@esbuild/linux-x64-musl": {
+			DistTags: map[string]string{"latest": ver},
+			Versions: map[string]mockVersionSpec{
+				ver: {
+					Version:             ver,
+					OS:                  []string{"linux"},
+					CPU:                 []string{"x64"},
+					Libc:                []string{"musl"},
+					OmitLibcInPackument: true,
+					Files:               map[string]string{"platform.txt": "linux-x64-musl\n"},
+				},
+			},
+		},
+		"@esbuild/darwin-arm64": {
+			DistTags: map[string]string{"latest": ver},
+			Versions: map[string]mockVersionSpec{
+				ver: {
+					Version: ver,
+					OS:      []string{"darwin"},
+					CPU:     []string{"arm64"},
+					Files:   map[string]string{"platform.txt": "darwin-arm64\n"},
+				},
+			},
+		},
+		"@esbuild/win32-x64": {
+			DistTags: map[string]string{"latest": ver},
+			Versions: map[string]mockVersionSpec{
+				ver: {
+					Version: ver,
+					OS:      []string{"win32"},
+					CPU:     []string{"x64"},
+					Files:   map[string]string{"platform.txt": "win32-x64\n"},
+				},
+			},
+		},
+	})
+
+	hosts := []struct {
+		name    string
+		host    platform.Platform
+		wantPkg string
+	}{
+		{
+			name:    "linux-x64-glibc",
+			host:    platform.Platform{OS: "linux", CPU: "x64", Libc: "glibc"},
+			wantPkg: "@esbuild/linux-x64",
+		},
+		{
+			name:    "linux-x64-musl",
+			host:    platform.Platform{OS: "linux", CPU: "x64", Libc: "musl"},
+			wantPkg: "@esbuild/linux-x64-musl",
+		},
+		{
+			name:    "darwin-arm64",
+			host:    platform.Platform{OS: "darwin", CPU: "arm64"},
+			wantPkg: "@esbuild/darwin-arm64",
+		},
+		{
+			name:    "win32-x64",
+			host:    platform.Platform{OS: "win32", CPU: "x64"},
+			wantPkg: "@esbuild/win32-x64",
+		},
+	}
+
+	assertHostOutcome := func(t *testing.T, projDir string, host platform.Platform, wantPkg, progress string) []byte {
+		t.Helper()
+
+		if got := reg.tarballHits.Load(); got != 2 {
+			t.Errorf("host %s: tarballHits = %d, want 2 (esbuild + %s)", host, got, wantPkg)
+		}
+		if got := reg.tarballDownloadCount("esbuild@" + ver); got != 1 {
+			t.Errorf("host %s: esbuild tarball downloads = %d, want 1", host, got)
+		}
+		if got := reg.tarballDownloadCount(wantPkg + "@" + ver); got != 1 {
+			t.Errorf("host %s: %s tarball downloads = %d, want 1", host, wantPkg, got)
+		}
+		for _, other := range allPlatformPkgs {
+			if other == wantPkg {
+				continue
+			}
+			if got := reg.tarballDownloadCount(other + "@" + ver); got != 0 {
+				t.Errorf("host %s: unexpected download of non-matching platform package %s (%d times)", host, other, got)
+			}
+		}
+
+		nm := filepath.Join(projDir, "node_modules")
+		if got := readInstalledPkgVersion(t, filepath.Join(nm, "esbuild")); got != ver {
+			t.Errorf("host %s: installed esbuild = %q, want %q", host, got, ver)
+		}
+		if got := readInstalledPkgVersion(t, filepath.Join(nm, filepath.FromSlash(wantPkg))); got != ver {
+			t.Errorf("host %s: installed %s = %q, want %q", host, wantPkg, got, ver)
+		}
+		for _, other := range allPlatformPkgs {
+			if other == wantPkg {
+				continue
+			}
+			assertPathMissing(t, filepath.Join(nm, filepath.FromSlash(other)))
+		}
+
+		wantProgress := fmt.Sprintf("Linking 2 package(s) (3 platform-specific optional package(s) skipped for %s)...", host.String())
+		if !strings.Contains(progress, wantProgress) {
+			t.Errorf("host %s: progress output missing %q\ngot:\n%s", host, wantProgress, progress)
+		}
+
+		lf, err := lockfile.Read(projDir)
+		if err != nil {
+			t.Fatalf("host %s: lockfile.Read: %v", host, err)
+		}
+		if lf.LockfileVersion != lockfile.CurrentVersion {
+			t.Errorf("host %s: lockfile_version = %d, want %d", host, lf.LockfileVersion, lockfile.CurrentVersion)
+		}
+		if len(lf.Packages) != 5 {
+			t.Errorf("host %s: lockfile package count = %d, want 5 (all platforms recorded)", host, len(lf.Packages))
+		}
+		pkgMap := lf.PackageMap()
+		for _, optName := range allPlatformPkgs {
+			entry, ok := pkgMap[optName+"@"+ver]
+			if !ok {
+				t.Errorf("host %s: n1.lock missing %s@%s", host, optName, ver)
+				continue
+			}
+			if !entry.Optional {
+				t.Errorf("host %s: n1.lock %s@%s Optional = false, want true", host, optName, ver)
+			}
+		}
+
+		rawLock, err := os.ReadFile(filepath.Join(projDir, lockfile.LockfileName))
+		if err != nil {
+			t.Fatalf("host %s: read n1.lock: %v", host, err)
+		}
+		return rawLock
+	}
+
+	var linuxPkgJSON []byte
+	var addLockBaseline []byte
+
+	t.Run("Add across all 4 hosts filters downloads and yields identical v2 n1.lock", func(t *testing.T) {
+		for _, tc := range hosts {
+			cfg := isolateEnv(t, reg.server.URL)
+			var progress bytes.Buffer
+			mgr := pkgmgr.NewManager(cfg)
+			mgr.Platform = tc.host
+			mgr.ProgressWriter = &progress
+
+			projDir := createProject(t, "multi-host-app", nil, nil)
+			reg.resetCounts()
+
+			res, err := mgr.Add(context.Background(), projDir, []string{"esbuild"}, false)
+			if err != nil {
+				t.Fatalf("host %s: Add(esbuild): %v", tc.name, err)
+			}
+			if res.TotalPackages != 2 {
+				t.Errorf("host %s: TotalPackages = %d, want 2", tc.name, res.TotalPackages)
+			}
+			if res.Downloaded != 2 {
+				t.Errorf("host %s: Downloaded = %d, want 2", tc.name, res.Downloaded)
+			}
+			if reg.versionMetaHits.Load() == 0 {
+				t.Errorf("host %s: expected FetchVersionMeta hits for exact optionalDependencies", tc.name)
+			}
+
+			rawLock := assertHostOutcome(t, projDir, tc.host, tc.wantPkg, progress.String())
+			if addLockBaseline == nil {
+				addLockBaseline = rawLock
+				var readErr error
+				linuxPkgJSON, readErr = os.ReadFile(filepath.Join(projDir, project.PackageJSONFile))
+				if readErr != nil {
+					t.Fatalf("read package.json: %v", readErr)
+				}
+			} else if !bytes.Equal(addLockBaseline, rawLock) {
+				t.Errorf("D1 invariant violated: n1.lock on %s differs from linux-x64-glibc\n--- linux-x64-glibc ---\n%s\n--- %s ---\n%s",
+					tc.name, string(addLockBaseline), tc.name, string(rawLock))
+			}
+		}
+	})
+
+	t.Run("Install across all 4 hosts filters downloads and yields identical v2 n1.lock", func(t *testing.T) {
+		for _, tc := range hosts {
+			cfg := isolateEnv(t, reg.server.URL)
+			var progress bytes.Buffer
+			mgr := pkgmgr.NewManager(cfg)
+			mgr.Platform = tc.host
+			mgr.ProgressWriter = &progress
+
+			projDir := createProject(t, "multi-host-app", map[string]string{"esbuild": "^" + ver}, nil)
+			reg.resetCounts()
+
+			res, err := mgr.Install(context.Background(), projDir, false)
+			if err != nil {
+				t.Fatalf("host %s: Install: %v", tc.name, err)
+			}
+			if res.FromLockfile {
+				t.Errorf("host %s: expected FromLockfile=false on fresh Install", tc.name)
+			}
+			if res.TotalPackages != 2 {
+				t.Errorf("host %s: TotalPackages = %d, want 2", tc.name, res.TotalPackages)
+			}
+			if res.Downloaded != 2 {
+				t.Errorf("host %s: Downloaded = %d, want 2", tc.name, res.Downloaded)
+			}
+
+			rawLock := assertHostOutcome(t, projDir, tc.host, tc.wantPkg, progress.String())
+			if !bytes.Equal(addLockBaseline, rawLock) {
+				t.Errorf("D1 invariant violated: Install n1.lock on %s differs from Add baseline\n--- baseline ---\n%s\n--- %s ---\n%s",
+					tc.name, string(addLockBaseline), tc.name, string(rawLock))
+			}
+		}
+	})
+
+	t.Run("cross-platform frozen lockfile generated on linux/x64/glibc installs darwin/arm64", func(t *testing.T) {
+		if len(addLockBaseline) == 0 || len(linuxPkgJSON) == 0 {
+			t.Fatal("prerequisite linux/x64/glibc lockfile not generated")
+		}
+
+		projDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(projDir, project.PackageJSONFile), linuxPkgJSON, 0o644); err != nil {
+			t.Fatalf("write package.json: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(projDir, lockfile.LockfileName), addLockBaseline, 0o644); err != nil {
+			t.Fatalf("write n1.lock: %v", err)
+		}
+
+		cfg := isolateEnv(t, reg.server.URL)
+		var progress bytes.Buffer
+		mgr := pkgmgr.NewManager(cfg)
+		darwinHost := platform.Platform{OS: "darwin", CPU: "arm64"}
+		mgr.Platform = darwinHost
+		mgr.ProgressWriter = &progress
+
+		reg.resetCounts()
+		res, err := mgr.Install(context.Background(), projDir, true)
+		if err != nil {
+			t.Fatalf("cross-platform frozen Install failed: %v", err)
+		}
+		if !res.FromLockfile {
+			t.Error("expected FromLockfile=true on cross-platform frozen Install")
+		}
+		if res.TotalPackages != 2 {
+			t.Errorf("TotalPackages = %d, want 2", res.TotalPackages)
+		}
+		if res.Downloaded != 2 {
+			t.Errorf("Downloaded = %d, want 2", res.Downloaded)
+		}
+		if hits := reg.metaHits.Load(); hits != 0 {
+			t.Errorf("expected 0 metadata HTTP hits on frozen lockfile install, got %d", hits)
+		}
+
+		gotLock := assertHostOutcome(t, projDir, darwinHost, "@esbuild/darwin-arm64", progress.String())
+		if !bytes.Equal(addLockBaseline, gotLock) {
+			t.Error("frozen Install must not modify n1.lock")
+		}
+	})
+}
+
+func TestManagerRequiredPlatformMismatch(t *testing.T) {
+	reg := newMockNPMRegistry(t, map[string]mockPkgEntry{
+		"darwin-only": {
+			DistTags: map[string]string{"latest": "1.0.0"},
+			Versions: map[string]mockVersionSpec{
+				"1.0.0": {
+					Version: "1.0.0",
+					OS:      []string{"darwin"},
+					CPU:     []string{"arm64"},
+				},
+			},
+		},
+		"musl-only": {
+			DistTags: map[string]string{"latest": "1.0.0"},
+			Versions: map[string]mockVersionSpec{
+				"1.0.0": {
+					Version: "1.0.0",
+					OS:      []string{"linux"},
+					CPU:     []string{"x64"},
+					Libc:    []string{"musl"},
+				},
+			},
+		},
+	})
+
+	linuxGlibc := platform.Platform{OS: "linux", CPU: "x64", Libc: "glibc"}
+
+	t.Run("Install fails with ErrUnsupportedPlatform mentioning required os/cpu and host", func(t *testing.T) {
+		cfg := isolateEnv(t, reg.server.URL)
+		mgr := pkgmgr.NewManager(cfg)
+		mgr.Platform = linuxGlibc
+
+		projDir := createProject(t, "req-mismatch-install", map[string]string{"darwin-only": "^1.0.0"}, nil)
+		reg.resetCounts()
+
+		_, err := mgr.Install(context.Background(), projDir, false)
+		if err == nil {
+			t.Fatal("expected Install to fail for incompatible required dependency, got nil")
+		}
+		if !errors.Is(err, pkgmgr.ErrUnsupportedPlatform) {
+			t.Fatalf("expected errors.Is(err, pkgmgr.ErrUnsupportedPlatform), got: %v", err)
+		}
+		msg := err.Error()
+		for _, want := range []string{"darwin-only@1.0.0", "os=[darwin]", "cpu=[arm64]", "linux-x64 (glibc)"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("error message %q missing %q", msg, want)
+			}
+		}
+		if got := reg.tarballHits.Load(); got != 0 {
+			t.Errorf("expected 0 tarball downloads on platform mismatch, got %d", got)
+		}
+		assertPathMissing(t, filepath.Join(projDir, "node_modules"))
+		assertPathMissing(t, filepath.Join(projDir, lockfile.LockfileName))
+	})
+
+	t.Run("Add fails with ErrUnsupportedPlatform and leaves package.json unchanged", func(t *testing.T) {
+		cfg := isolateEnv(t, reg.server.URL)
+		mgr := pkgmgr.NewManager(cfg)
+		mgr.Platform = linuxGlibc
+
+		projDir := createProject(t, "req-mismatch-add", nil, nil)
+		pkgPath := filepath.Join(projDir, project.PackageJSONFile)
+		before, err := os.ReadFile(pkgPath)
+		if err != nil {
+			t.Fatalf("read package.json before: %v", err)
+		}
+
+		reg.resetCounts()
+		_, err = mgr.Add(context.Background(), projDir, []string{"musl-only"}, false)
+		if err == nil {
+			t.Fatal("expected Add(musl-only) to fail on linux/x64/glibc, got nil")
+		}
+		if !errors.Is(err, pkgmgr.ErrUnsupportedPlatform) {
+			t.Fatalf("expected errors.Is(err, pkgmgr.ErrUnsupportedPlatform), got: %v", err)
+		}
+		msg := err.Error()
+		for _, want := range []string{"musl-only@1.0.0", "libc=[musl]", "linux-x64 (glibc)"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("error message %q missing %q", msg, want)
+			}
+		}
+		if got := reg.tarballHits.Load(); got != 0 {
+			t.Errorf("expected 0 tarball downloads on failed Add, got %d", got)
+		}
+		after, err := os.ReadFile(pkgPath)
+		if err != nil {
+			t.Fatalf("read package.json after: %v", err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Errorf("package.json mutated on failed Add:\nbefore:\n%s\nafter:\n%s", before, after)
+		}
+		assertPathMissing(t, filepath.Join(projDir, lockfile.LockfileName))
+	})
+}
+
+func TestManagerIncompatibleOptionalParentExcludesExclusiveTransitiveDeps(t *testing.T) {
+	reg := newMockNPMRegistry(t, map[string]mockPkgEntry{
+		"app-core": {
+			DistTags: map[string]string{"latest": "1.0.0"},
+			Versions: map[string]mockVersionSpec{
+				"1.0.0": {
+					Version: "1.0.0",
+					Dependencies: map[string]string{
+						"shared-util": "^1.0.0",
+					},
+					OptionalDependencies: map[string]string{
+						"darwin-addon": "1.0.0",
+					},
+				},
+			},
+		},
+		"darwin-addon": {
+			DistTags: map[string]string{"latest": "1.0.0"},
+			Versions: map[string]mockVersionSpec{
+				"1.0.0": {
+					Version: "1.0.0",
+					OS:      []string{"darwin"},
+					Dependencies: map[string]string{
+						"darwin-exclusive-child": "^1.0.0",
+						"shared-util":            "^1.0.0",
+					},
+				},
+			},
+		},
+		"darwin-exclusive-child": {
+			DistTags: map[string]string{"latest": "1.0.0"},
+			Versions: map[string]mockVersionSpec{
+				"1.0.0": {
+					Version: "1.0.0",
+					Dependencies: map[string]string{
+						"darwin-exclusive-grandchild": "^1.0.0",
+					},
+				},
+			},
+		},
+		"darwin-exclusive-grandchild": {
+			DistTags: map[string]string{"latest": "1.0.0"},
+			Versions: map[string]mockVersionSpec{
+				"1.0.0": {Version: "1.0.0"},
+			},
+		},
+		"shared-util": {
+			DistTags: map[string]string{"latest": "1.0.0"},
+			Versions: map[string]mockVersionSpec{
+				"1.0.0": {Version: "1.0.0"},
+			},
+		},
+	})
+
+	t.Run("linux skips incompatible optional parent and its exclusive descendants while keeping shared required child", func(t *testing.T) {
+		cfg := isolateEnv(t, reg.server.URL)
+		mgr := pkgmgr.NewManager(cfg)
+		mgr.Platform = platform.Platform{OS: "linux", CPU: "x64", Libc: "glibc"}
+
+		projDir := createProject(t, "opt-transitive-linux", map[string]string{"app-core": "^1.0.0"}, nil)
+		reg.resetCounts()
+
+		res, err := mgr.Install(context.Background(), projDir, false)
+		if err != nil {
+			t.Fatalf("Install failed: %v", err)
+		}
+		if res.TotalPackages != 2 {
+			t.Errorf("TotalPackages = %d, want 2 (app-core, shared-util)", res.TotalPackages)
+		}
+		if res.Downloaded != 2 {
+			t.Errorf("Downloaded = %d, want 2", res.Downloaded)
+		}
+		if got := reg.tarballHits.Load(); got != 2 {
+			t.Errorf("tarballHits = %d, want 2", got)
+		}
+
+		for _, kept := range []string{"app-core@1.0.0", "shared-util@1.0.0"} {
+			if got := reg.tarballDownloadCount(kept); got != 1 {
+				t.Errorf("%s download count = %d, want 1", kept, got)
+			}
+		}
+		for _, excluded := range []string{
+			"darwin-addon@1.0.0",
+			"darwin-exclusive-child@1.0.0",
+			"darwin-exclusive-grandchild@1.0.0",
+		} {
+			if got := reg.tarballDownloadCount(excluded); got != 0 {
+				t.Errorf("%s download count = %d, want 0", excluded, got)
+			}
+		}
+
+		nm := filepath.Join(projDir, "node_modules")
+		if got := readInstalledPkgVersion(t, filepath.Join(nm, "app-core")); got != "1.0.0" {
+			t.Errorf("app-core = %q, want 1.0.0", got)
+		}
+		if got := readInstalledPkgVersion(t, filepath.Join(nm, "shared-util")); got != "1.0.0" {
+			t.Errorf("shared-util = %q, want 1.0.0", got)
+		}
+		assertPathMissing(t, filepath.Join(nm, "darwin-addon"))
+		assertPathMissing(t, filepath.Join(nm, "darwin-exclusive-child"))
+		assertPathMissing(t, filepath.Join(nm, "darwin-exclusive-grandchild"))
+
+		lf, err := lockfile.Read(projDir)
+		if err != nil {
+			t.Fatalf("lockfile.Read: %v", err)
+		}
+		pkgMap := lf.PackageMap()
+		if len(pkgMap) != 5 {
+			t.Errorf("n1.lock package count = %d, want 5", len(pkgMap))
+		}
+		if pkgMap["shared-util@1.0.0"].Optional {
+			t.Error("shared-util@1.0.0 should have Optional=false because it is reachable via required path")
+		}
+		for _, optKey := range []string{
+			"darwin-addon@1.0.0",
+			"darwin-exclusive-child@1.0.0",
+			"darwin-exclusive-grandchild@1.0.0",
+		} {
+			if !pkgMap[optKey].Optional {
+				t.Errorf("%s should have Optional=true in n1.lock", optKey)
+			}
+		}
+	})
+
+	t.Run("darwin installs optional parent and all of its transitive descendants", func(t *testing.T) {
+		cfg := isolateEnv(t, reg.server.URL)
+		mgr := pkgmgr.NewManager(cfg)
+		mgr.Platform = platform.Platform{OS: "darwin", CPU: "arm64"}
+
+		projDir := createProject(t, "opt-transitive-darwin", map[string]string{"app-core": "^1.0.0"}, nil)
+		reg.resetCounts()
+
+		res, err := mgr.Install(context.Background(), projDir, false)
+		if err != nil {
+			t.Fatalf("Install failed: %v", err)
+		}
+		if res.TotalPackages != 5 || res.Downloaded != 5 {
+			t.Errorf("TotalPackages=%d Downloaded=%d, want 5 and 5", res.TotalPackages, res.Downloaded)
+		}
+		if got := reg.tarballHits.Load(); got != 5 {
+			t.Errorf("tarballHits = %d, want 5", got)
+		}
+		nm := filepath.Join(projDir, "node_modules")
+		for _, name := range []string{
+			"app-core",
+			"shared-util",
+			"darwin-addon",
+			"darwin-exclusive-child",
+			"darwin-exclusive-grandchild",
+		} {
+			if got := readInstalledPkgVersion(t, filepath.Join(nm, name)); got != "1.0.0" {
+				t.Errorf("installed %s = %q, want 1.0.0", name, got)
+			}
+		}
+	})
+}
+
+func TestManagerV1LockfileMigration(t *testing.T) {
+	reg := newMockNPMRegistry(t, map[string]mockPkgEntry{
+		"esbuild": {
+			DistTags: map[string]string{"latest": "0.28.2"},
+			Versions: map[string]mockVersionSpec{
+				"0.28.2": {
+					Version: "0.28.2",
+					OptionalDependencies: map[string]string{
+						"@esbuild/linux-x64":    "0.28.2",
+						"@esbuild/darwin-arm64": "0.28.2",
+					},
+				},
+			},
+		},
+		"@esbuild/linux-x64": {
+			DistTags: map[string]string{"latest": "0.28.2"},
+			Versions: map[string]mockVersionSpec{
+				"0.28.2": {
+					Version: "0.28.2",
+					OS:      []string{"linux"},
+					CPU:     []string{"x64"},
+				},
+			},
+		},
+		"@esbuild/darwin-arm64": {
+			DistTags: map[string]string{"latest": "0.28.2"},
+			Versions: map[string]mockVersionSpec{
+				"0.28.2": {
+					Version: "0.28.2",
+					OS:      []string{"darwin"},
+					CPU:     []string{"arm64"},
+				},
+			},
+		},
+	})
+
+	cfg := isolateEnv(t, reg.server.URL)
+	var progress bytes.Buffer
+	mgr := pkgmgr.NewManager(cfg)
+	mgr.Platform = platform.Platform{OS: "linux", CPU: "x64", Libc: "glibc"}
+	mgr.ProgressWriter = &progress
+
+	projDir := createProject(t, "v1-migration-app", map[string]string{"esbuild": "^0.28.2"}, nil)
+	v1Lock := `lockfile_version = 1
+
+[root]
+name = "v1-migration-app"
+
+[root.dependencies]
+esbuild = "^0.28.2"
+
+[root.resolved]
+esbuild = "0.28.2"
+
+[[packages]]
+name = "esbuild"
+version = "0.28.2"
+resolved = "` + reg.server.URL + `/tarballs/esbuild/0.28.2.tgz"
+`
+	lockPath := filepath.Join(projDir, lockfile.LockfileName)
+	if err := os.WriteFile(lockPath, []byte(v1Lock), 0o644); err != nil {
+		t.Fatalf("write v1 n1.lock: %v", err)
+	}
+
+	const migrationNotice = "n1.lock was created by an older n1 (lockfile_version 1); regenerating it with optionalDependencies support"
+
+	// 1. --frozen-lockfile MUST fail wrapping ErrFrozenLockfile with regeneration guidance and leave v1 n1.lock untouched.
+	_, err := mgr.Install(context.Background(), projDir, true)
+	if err == nil {
+		t.Fatal("expected frozen Install with v1 n1.lock to fail, got nil")
+	}
+	if !errors.Is(err, pkgmgr.ErrFrozenLockfile) {
+		t.Errorf("expected errors.Is(err, pkgmgr.ErrFrozenLockfile), got: %v", err)
+	}
+	if !errors.Is(err, lockfile.ErrUnsupportedVersion) {
+		t.Errorf("expected errors.Is(err, lockfile.ErrUnsupportedVersion), got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "without --frozen-lockfile to regenerate it") {
+		t.Errorf("frozen v1 error missing regeneration guidance: %q", err.Error())
+	}
+	if strings.Contains(progress.String(), migrationNotice) {
+		t.Errorf("frozen v1 failure should not emit non-frozen migration notice, got:\n%s", progress.String())
+	}
+	afterFrozen, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("read n1.lock after frozen failure: %v", err)
+	}
+	if string(afterFrozen) != v1Lock {
+		t.Error("v1 n1.lock was modified on failed frozen Install")
+	}
+
+	// 2. Non-frozen Install emits the one-time migration notice and regenerates v2 n1.lock.
+	progress.Reset()
+	reg.resetCounts()
+	res, err := mgr.Install(context.Background(), projDir, false)
+	if err != nil {
+		t.Fatalf("non-frozen Install migration failed: %v", err)
+	}
+	if res.FromLockfile {
+		t.Error("expected FromLockfile=false when regenerating v1 n1.lock")
+	}
+	if res.TotalPackages != 2 {
+		t.Errorf("TotalPackages = %d, want 2 (esbuild + @esbuild/linux-x64)", res.TotalPackages)
+	}
+	if count := strings.Count(progress.String(), migrationNotice); count != 1 {
+		t.Errorf("expected migration notice exactly once, got %d times in:\n%s", count, progress.String())
+	}
+
+	lf, err := lockfile.Read(projDir)
+	if err != nil {
+		t.Fatalf("lockfile.Read after migration: %v", err)
+	}
+	if lf.LockfileVersion != lockfile.CurrentVersion {
+		t.Errorf("migrated lockfile_version = %d, want %d", lf.LockfileVersion, lockfile.CurrentVersion)
+	}
+	pkgMap := lf.PackageMap()
+	if _, ok := pkgMap["@esbuild/linux-x64@0.28.2"]; !ok {
+		t.Error("expected migrated v2 n1.lock to include @esbuild/linux-x64@0.28.2")
+	}
+	if _, ok := pkgMap["@esbuild/darwin-arm64@0.28.2"]; !ok {
+		t.Error("expected migrated v2 n1.lock to include @esbuild/darwin-arm64@0.28.2")
+	}
+
+	nm := filepath.Join(projDir, "node_modules")
+	if got := readInstalledPkgVersion(t, filepath.Join(nm, "@esbuild", "linux-x64")); got != "0.28.2" {
+		t.Errorf("installed @esbuild/linux-x64 = %q, want 0.28.2", got)
+	}
+	assertPathMissing(t, filepath.Join(nm, "@esbuild", "darwin-arm64"))
+
+	// 3. Subsequent Install uses v2 fast path and does not repeat the migration notice.
+	progress.Reset()
+	reg.resetCounts()
+	res2, err := mgr.Install(context.Background(), projDir, false)
+	if err != nil {
+		t.Fatalf("post-migration Install failed: %v", err)
+	}
+	if !res2.FromLockfile {
+		t.Error("expected FromLockfile=true after v2 regeneration")
+	}
+	if strings.Contains(progress.String(), migrationNotice) {
+		t.Errorf("migration notice must not repeat after regeneration:\n%s", progress.String())
+	}
+}
+
+func TestManagerOptionalDependenciesInPackageJSONAndUnknownKeysPreserved(t *testing.T) {
+	reg := newMockNPMRegistry(t, map[string]mockPkgEntry{
+		"core-lib": {
+			DistTags: map[string]string{"latest": "1.2.0"},
+			Versions: map[string]mockVersionSpec{
+				"1.2.0": {Version: "1.2.0"},
+			},
+		},
+		"opt-any": {
+			DistTags: map[string]string{"latest": "2.0.0"},
+			Versions: map[string]mockVersionSpec{
+				"2.0.0": {Version: "2.0.0"},
+			},
+		},
+		"opt-darwin": {
+			DistTags: map[string]string{"latest": "3.0.0"},
+			Versions: map[string]mockVersionSpec{
+				"3.0.0": {
+					Version: "3.0.0",
+					OS:      []string{"darwin"},
+				},
+			},
+		},
+	})
+
+	cfg := isolateEnv(t, reg.server.URL)
+	mgr := pkgmgr.NewManager(cfg)
+	mgr.Platform = platform.Platform{OS: "linux", CPU: "x64", Libc: "glibc"}
+
+	projDir := t.TempDir()
+	initialPkgJSON := `{
+  "name": "preserve-keys-app",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./dist/index.js",
+    "./utils": "./dist/utils.js"
+  },
+  "peerDependencies": {
+    "react": ">=18.0.0"
+  },
+  "optionalDependencies": {
+    "opt-any": "^2.0.0",
+    "opt-darwin": "^3.0.0"
+  }
+}
+`
+	pkgPath := filepath.Join(projDir, project.PackageJSONFile)
+	if err := os.WriteFile(pkgPath, []byte(initialPkgJSON), 0o644); err != nil {
+		t.Fatalf("write initial package.json: %v", err)
+	}
+
+	assertUnknownKeysIntact := func(t *testing.T, stage string) {
+		t.Helper()
+		rawBytes, err := os.ReadFile(pkgPath)
+		if err != nil {
+			t.Fatalf("%s: read package.json: %v", stage, err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(rawBytes, &doc); err != nil {
+			t.Fatalf("%s: unmarshal package.json: %v\ncontent:\n%s", stage, err, string(rawBytes))
+		}
+		if got, _ := doc["type"].(string); got != "module" {
+			t.Errorf("%s: package.json type = %v, want %q", stage, doc["type"], "module")
+		}
+		exportsMap, ok := doc["exports"].(map[string]any)
+		if !ok || exportsMap["."] != "./dist/index.js" || exportsMap["./utils"] != "./dist/utils.js" {
+			t.Errorf("%s: package.json exports corrupted: %#v", stage, doc["exports"])
+		}
+		peerMap, ok := doc["peerDependencies"].(map[string]any)
+		if !ok || peerMap["react"] != ">=18.0.0" {
+			t.Errorf("%s: package.json peerDependencies corrupted: %#v", stage, doc["peerDependencies"])
+		}
+	}
+
+	// 1. Install handles root optionalDependencies: installs opt-any, skips opt-darwin on linux.
+	reg.resetCounts()
+	instRes, err := mgr.Install(context.Background(), projDir, false)
+	if err != nil {
+		t.Fatalf("Install failed: %v", err)
+	}
+	if instRes.TotalPackages != 1 {
+		t.Errorf("Install TotalPackages = %d, want 1 (opt-any only)", instRes.TotalPackages)
+	}
+	if got := reg.tarballDownloadCount("opt-darwin@3.0.0"); got != 0 {
+		t.Errorf("expected 0 downloads for incompatible root optional opt-darwin, got %d", got)
+	}
+	nm := filepath.Join(projDir, "node_modules")
+	if got := readInstalledPkgVersion(t, filepath.Join(nm, "opt-any")); got != "2.0.0" {
+		t.Errorf("installed opt-any = %q, want 2.0.0", got)
+	}
+	assertPathMissing(t, filepath.Join(nm, "opt-darwin"))
+
+	// 2. Add a required package keeps optionalDependencies and preserves unknown top-level keys.
+	if _, err := mgr.Add(context.Background(), projDir, []string{"core-lib"}, false); err != nil {
+		t.Fatalf("Add(core-lib) failed: %v", err)
+	}
+	assertUnknownKeysIntact(t, "after Add(core-lib)")
+
+	pkg, err := project.ReadPackageJSON(projDir)
+	if err != nil {
+		t.Fatalf("ReadPackageJSON after Add(core-lib): %v", err)
+	}
+	if pkg.Dependencies["core-lib"] != "^1.2.0" {
+		t.Errorf("dependencies[core-lib] = %q, want ^1.2.0", pkg.Dependencies["core-lib"])
+	}
+	if pkg.OptionalDependencies["opt-any"] != "^2.0.0" || pkg.OptionalDependencies["opt-darwin"] != "^3.0.0" {
+		t.Errorf("optionalDependencies unexpected after Add(core-lib): %v", pkg.OptionalDependencies)
+	}
+
+	// 3. Add an existing optionalDependency as devDependency moves it out of optionalDependencies.
+	if _, err := mgr.Add(context.Background(), projDir, []string{"opt-any"}, true); err != nil {
+		t.Fatalf("Add(opt-any, dev) failed: %v", err)
+	}
+	assertUnknownKeysIntact(t, "after Add(opt-any, dev)")
+
+	pkg, err = project.ReadPackageJSON(projDir)
+	if err != nil {
+		t.Fatalf("ReadPackageJSON after moving opt-any: %v", err)
+	}
+	if pkg.DevDependencies["opt-any"] != "^2.0.0" {
+		t.Errorf("devDependencies[opt-any] = %q, want ^2.0.0", pkg.DevDependencies["opt-any"])
+	}
+	if _, stillOpt := pkg.OptionalDependencies["opt-any"]; stillOpt {
+		t.Errorf("expected opt-any to be removed from optionalDependencies, got %v", pkg.OptionalDependencies)
+	}
+	if pkg.OptionalDependencies["opt-darwin"] != "^3.0.0" {
+		t.Errorf("expected opt-darwin to remain in optionalDependencies, got %v", pkg.OptionalDependencies)
+	}
+
+	// 4. Remove a package declared only in optionalDependencies succeeds and preserves unknown top-level keys.
+	rmRes, err := mgr.Remove(context.Background(), projDir, []string{"opt-darwin"})
+	if err != nil {
+		t.Fatalf("Remove(opt-darwin) failed: %v", err)
+	}
+	if rmRes.TotalPackages != 2 {
+		t.Errorf("Remove(opt-darwin) TotalPackages = %d, want 2 (core-lib, opt-any)", rmRes.TotalPackages)
+	}
+	assertUnknownKeysIntact(t, "after Remove(opt-darwin)")
+
+	pkg, err = project.ReadPackageJSON(projDir)
+	if err != nil {
+		t.Fatalf("ReadPackageJSON after Remove(opt-darwin): %v", err)
+	}
+	if len(pkg.OptionalDependencies) != 0 {
+		t.Errorf("expected empty optionalDependencies after removing opt-darwin, got %v", pkg.OptionalDependencies)
+	}
+
+	lf, err := lockfile.Read(projDir)
+	if err != nil {
+		t.Fatalf("lockfile.Read after Remove(opt-darwin): %v", err)
+	}
+	if !lf.MatchesManifest(pkg) {
+		t.Error("expected n1.lock to match package.json after Remove(opt-darwin)")
+	}
+	if _, exists := lf.PackageMap()["opt-darwin@3.0.0"]; exists {
+		t.Error("expected opt-darwin@3.0.0 to be removed from n1.lock")
 	}
 }
