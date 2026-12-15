@@ -3,7 +3,7 @@
 - **対象フェーズ**: Phase 2（自己アップデート・グローバルパッケージ管理・Node.js アンインストール・旧 `n1 use` 完全廃止・**`optionalDependencies`（`os`/`cpu`/`libc` フィルタ）対応**）
 - **作業ブランチ**: `feat/phase2`（`main` から分岐し `fab3338` の CLI 整理を取り込み済み。全 Wave の隔離 worktree は `feat/phase2` を起点とし、完了後 `feat/phase2` へ統合して `main` 向け PR でマージする）
 - **最終更新日**: 2026-12-14
-- **ステータス**: 機能 1〜3＋`n1 use` 廃止は実装・統合ゲート通過済み（`v0.3.0-beta.1` 公開済み）。**機能 4（`optionalDependencies`, §6）およびマージ前実レジストリ E2E（`.github/workflows/e2e.yml`）の設計確定 — Wave 5 実装中**
+- **ステータス**: 完了（機能 1〜4＋`n1 use` 廃止＋`.github/workflows/e2e.yml` 全 Wave 実装・1対1レビュー・独立テスト・統合ゲート・Docker 実機 E2E 通過済み）
 - **前提ドキュメント**: [SPEC.md](./SPEC.md)（Phase 1 MVP）、[CI_CD.md](./CI_CD.md)（GitHub Releases 配布契約）
 
 ---
@@ -361,7 +361,7 @@ func (m *Manager) Uninstall(specs []string, opts UninstallOptions) (*UninstallRe
 
 ## 6. 機能 4: `optionalDependencies`（`os`/`cpu`/`libc` フィルタ）対応
 
-> **ステータス: 設計確定（2026-12-14）**。D1〜D6 およびマージ前実レジストリ E2E（`.github/workflows/e2e.yml`）方針すべて確定済み。Wave 5（§7）で実装する。
+> **ステータス: 完了（2026-12-14）**。Wave 5 全工程（実装・1対1レビュー・独立テスト・統合ゲート・Docker 実機 E2E）通過済み。
 
 ### 6.1 背景・目的
 
