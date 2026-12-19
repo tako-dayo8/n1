@@ -20,7 +20,7 @@ const (
 	LockfileName = "n1.lock"
 
 	// CurrentVersion is the current supported schema version of n1.lock.
-	CurrentVersion = 2
+	CurrentVersion = 3
 )
 
 var (
@@ -52,13 +52,20 @@ func (e *VersionError) Unwrap() error {
 	return ErrUnsupportedVersion
 }
 
+// PeerDepMeta records optional metadata for a root peerDependency declaration.
+type PeerDepMeta struct {
+	Optional bool `toml:"optional,omitempty"`
+}
+
 // Root records the root project's declared dependency snapshot and direct resolutions.
 type Root struct {
-	Name                 string            `toml:"name,omitempty"`
-	Dependencies         map[string]string `toml:"dependencies,omitempty"`
-	DevDependencies      map[string]string `toml:"dev_dependencies,omitempty"`
-	OptionalDependencies map[string]string `toml:"optional_dependencies,omitempty"`
-	Resolved             map[string]string `toml:"resolved,omitempty"`
+	Name                 string                 `toml:"name,omitempty"`
+	Dependencies         map[string]string      `toml:"dependencies,omitempty"`
+	DevDependencies      map[string]string      `toml:"dev_dependencies,omitempty"`
+	OptionalDependencies map[string]string      `toml:"optional_dependencies,omitempty"`
+	PeerDependencies     map[string]string      `toml:"peer_dependencies,omitempty"`
+	PeerDependenciesMeta map[string]PeerDepMeta `toml:"peer_dependencies_meta,omitempty"`
+	Resolved             map[string]string      `toml:"resolved,omitempty"`
 }
 
 // Package represents a single resolved package node in the logical dependency graph.
@@ -74,6 +81,7 @@ type Package struct {
 	Bin                  map[string]string `toml:"bin,omitempty"`
 	Dependencies         map[string]string `toml:"dependencies,omitempty"`
 	OptionalDependencies map[string]string `toml:"optional_dependencies,omitempty"`
+	PeerDependencies     map[string]string `toml:"peer_dependencies,omitempty"`
 }
 
 // Lockfile is the layout-independent logical dependency graph stored in n1.lock.
@@ -100,6 +108,8 @@ func (l *Lockfile) Normalize() {
 	l.Root.Dependencies = nilIfEmpty(l.Root.Dependencies)
 	l.Root.DevDependencies = nilIfEmpty(l.Root.DevDependencies)
 	l.Root.OptionalDependencies = nilIfEmpty(l.Root.OptionalDependencies)
+	l.Root.PeerDependencies = nilIfEmpty(l.Root.PeerDependencies)
+	l.Root.PeerDependenciesMeta = normalizePeerDepMeta(l.Root.PeerDependenciesMeta)
 	l.Root.Resolved = nilIfEmpty(l.Root.Resolved)
 
 	if len(l.Packages) == 0 {
@@ -114,6 +124,7 @@ func (l *Lockfile) Normalize() {
 		l.Packages[i].Bin = nilIfEmpty(l.Packages[i].Bin)
 		l.Packages[i].Dependencies = nilIfEmpty(l.Packages[i].Dependencies)
 		l.Packages[i].OptionalDependencies = nilIfEmpty(l.Packages[i].OptionalDependencies)
+		l.Packages[i].PeerDependencies = nilIfEmpty(l.Packages[i].PeerDependencies)
 	}
 
 	slices.SortStableFunc(l.Packages, comparePackages)
@@ -133,8 +144,8 @@ func (l *Lockfile) PackageMap() map[string]Package {
 }
 
 // MatchesManifest reports whether l is a valid, complete CurrentVersion lockfile
-// matching the declared dependencies, devDependencies, and optionalDependencies
-// of pkg.
+// matching the declared dependencies, devDependencies, optionalDependencies,
+// peerDependencies, and peerDependenciesMeta of pkg.
 func (l *Lockfile) MatchesManifest(pkg *project.PackageJSON) bool {
 	if l == nil || pkg == nil || l.LockfileVersion != CurrentVersion {
 		return false
@@ -146,6 +157,12 @@ func (l *Lockfile) MatchesManifest(pkg *project.PackageJSON) bool {
 		return false
 	}
 	if !equalStringMaps(l.Root.OptionalDependencies, pkg.OptionalDependencies) {
+		return false
+	}
+	if !equalStringMaps(l.Root.PeerDependencies, pkg.PeerDependencies) {
+		return false
+	}
+	if !equalNormalizedPeerDepMeta(l.Root.PeerDependenciesMeta, pkg.PeerDependenciesMeta) {
 		return false
 	}
 
@@ -187,15 +204,24 @@ func (l *Lockfile) MatchesManifest(pkg *project.PackageJSON) bool {
 			return false
 		}
 	}
-	for name := range l.Root.Resolved {
-		_, inDeps := pkg.Dependencies[name]
-		_, inDevDeps := pkg.DevDependencies[name]
-		_, inOptDeps := pkg.OptionalDependencies[name]
-		if !inDeps && !inDevDeps && !inOptDeps {
+	for name := range pkg.PeerDependencies {
+		ver, ok := l.Root.Resolved[name]
+		if pkg.PeerDependenciesMeta[name].Optional {
+			if !ok {
+				continue
+			}
+		} else if !ok {
+			return false
+		}
+		if ver == "" {
+			return false
+		}
+		if _, ok := pkgMap[PackageKey(name, ver)]; !ok {
 			return false
 		}
 	}
 
+	peerResolvedRefs := make(map[string]struct{})
 	for _, p := range l.Packages {
 		for depName, depVer := range p.Dependencies {
 			if depVer == "" {
@@ -212,6 +238,34 @@ func (l *Lockfile) MatchesManifest(pkg *project.PackageJSON) bool {
 			if _, ok := pkgMap[PackageKey(optName, optVer)]; !ok {
 				return false
 			}
+		}
+		for peerName, peerVer := range p.PeerDependencies {
+			if peerVer == "" {
+				return false
+			}
+			key := PackageKey(peerName, peerVer)
+			if _, ok := pkgMap[key]; !ok {
+				return false
+			}
+			peerResolvedRefs[key] = struct{}{}
+		}
+	}
+
+	for name, ver := range l.Root.Resolved {
+		if ver == "" {
+			return false
+		}
+		key := PackageKey(name, ver)
+		if _, ok := pkgMap[key]; !ok {
+			return false
+		}
+		_, inDeps := pkg.Dependencies[name]
+		_, inDevDeps := pkg.DevDependencies[name]
+		_, inOptDeps := pkg.OptionalDependencies[name]
+		_, inPeerDeps := pkg.PeerDependencies[name]
+		_, inPkgPeerRef := peerResolvedRefs[key]
+		if !inDeps && !inDevDeps && !inOptDeps && !inPeerDeps && !inPkgPeerRef {
+			return false
 		}
 	}
 
@@ -321,6 +375,8 @@ func cloneLockfile(l *Lockfile) *Lockfile {
 			Dependencies:         cloneStringMap(l.Root.Dependencies),
 			DevDependencies:      cloneStringMap(l.Root.DevDependencies),
 			OptionalDependencies: cloneStringMap(l.Root.OptionalDependencies),
+			PeerDependencies:     cloneStringMap(l.Root.PeerDependencies),
+			PeerDependenciesMeta: clonePeerDepMeta(l.Root.PeerDependenciesMeta),
 			Resolved:             cloneStringMap(l.Root.Resolved),
 		},
 	}
@@ -339,6 +395,7 @@ func cloneLockfile(l *Lockfile) *Lockfile {
 				Bin:                  cloneStringMap(p.Bin),
 				Dependencies:         cloneStringMap(p.Dependencies),
 				OptionalDependencies: cloneStringMap(p.OptionalDependencies),
+				PeerDependencies:     cloneStringMap(p.PeerDependencies),
 			}
 		}
 	}
@@ -377,6 +434,50 @@ func cloneStringMap(m map[string]string) map[string]string {
 		return nil
 	}
 	return maps.Clone(m)
+}
+
+func clonePeerDepMeta(m map[string]PeerDepMeta) map[string]PeerDepMeta {
+	if len(m) == 0 {
+		return nil
+	}
+	return maps.Clone(m)
+}
+
+func normalizePeerDepMeta(m map[string]PeerDepMeta) map[string]PeerDepMeta {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]PeerDepMeta, len(m))
+	for k, v := range m {
+		if !v.Optional {
+			continue
+		}
+		out[k] = PeerDepMeta{Optional: true}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func equalNormalizedPeerDepMeta(a map[string]PeerDepMeta, b map[string]project.PeerDepMeta) bool {
+	aCount := 0
+	for k, av := range a {
+		if !av.Optional {
+			continue
+		}
+		aCount++
+		if !b[k].Optional {
+			return false
+		}
+	}
+	bCount := 0
+	for _, bv := range b {
+		if bv.Optional {
+			bCount++
+		}
+	}
+	return aCount == bCount
 }
 
 func nilIfEmpty(m map[string]string) map[string]string {

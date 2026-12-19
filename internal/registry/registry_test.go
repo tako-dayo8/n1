@@ -1508,3 +1508,313 @@ func TestClientFetchVersionMeta(t *testing.T) {
 		}
 	})
 }
+
+func TestVersionMetaPeerDependenciesAndMeta(t *testing.T) {
+	tests := []struct {
+		name         string
+		rawJSON      string
+		wantPeerDeps map[string]string
+		wantPeerMeta map[string]registry.PeerDepMeta
+		wantErr      bool
+	}{
+		{
+			name: "normal peerDependencies and peerDependenciesMeta with optional true and false",
+			rawJSON: `{
+				"name": "eslint-plugin-react",
+				"version": "7.37.0",
+				"peerDependencies": {
+					"eslint": "^3 || ^4 || ^5 || ^6 || ^7 || ^8 || ^9.7",
+					"@types/react": ">=18.0.0",
+					"typescript": ">=5.0.0"
+				},
+				"peerDependenciesMeta": {
+					"@types/react": {"optional": true},
+					"eslint": {"optional": false},
+					"typescript": {}
+				}
+			}`,
+			wantPeerDeps: map[string]string{
+				"eslint":       "^3 || ^4 || ^5 || ^6 || ^7 || ^8 || ^9.7",
+				"@types/react": ">=18.0.0",
+				"typescript":   ">=5.0.0",
+			},
+			wantPeerMeta: map[string]registry.PeerDepMeta{
+				"@types/react": {Optional: true},
+			},
+		},
+		{
+			name:         "omitted peerDependencies and peerDependenciesMeta",
+			rawJSON:      `{"name":"plain","version":"1.0.0"}`,
+			wantPeerDeps: nil,
+			wantPeerMeta: nil,
+		},
+		{
+			name:         "null peerDependencies and peerDependenciesMeta",
+			rawJSON:      `{"name":"null-peers","version":"1.0.0","peerDependencies":null,"peerDependenciesMeta":null}`,
+			wantPeerDeps: nil,
+			wantPeerMeta: nil,
+		},
+		{
+			name:         "empty objects for peerDependencies and peerDependenciesMeta",
+			rawJSON:      `{"name":"empty-peers","version":"1.0.0","peerDependencies":{},"peerDependenciesMeta":{}}`,
+			wantPeerDeps: map[string]string{},
+			wantPeerMeta: nil,
+		},
+		{
+			name:         "empty array for peerDependencies is tolerated as nil",
+			rawJSON:      `{"name":"arr-peers","version":"1.0.0","peerDependencies":[]}`,
+			wantPeerDeps: nil,
+			wantPeerMeta: nil,
+		},
+		{
+			name:    "non-empty array for peerDependencies errors",
+			rawJSON: `{"name":"bad-peers","version":"1.0.0","peerDependencies":["react"]}`,
+			wantErr: true,
+		},
+		{
+			name:    "non-string value in peerDependencies errors",
+			rawJSON: `{"name":"bad-peer-val","version":"1.0.0","peerDependencies":{"react":18}}`,
+			wantErr: true,
+		},
+		{
+			name:    "string value for peerDependencies errors",
+			rawJSON: `{"name":"bad-peer-str","version":"1.0.0","peerDependencies":"react@^18"}`,
+			wantErr: true,
+		},
+		{
+			name: "peerDependenciesMeta with all optional false normalizes to nil",
+			rawJSON: `{
+				"name": "all-required",
+				"version": "1.0.0",
+				"peerDependencies": {"react": "^18.0.0"},
+				"peerDependenciesMeta": {
+					"react": {"optional": false},
+					"react-dom": {}
+				}
+			}`,
+			wantPeerDeps: map[string]string{"react": "^18.0.0"},
+			wantPeerMeta: nil,
+		},
+		{
+			name: "peerDependenciesMeta non-object top-level values safely ignored",
+			rawJSON: `{
+				"name": "meta-array",
+				"version": "1.0.0",
+				"peerDependencies": {"react": "^18.0.0"},
+				"peerDependenciesMeta": ["react"]
+			}`,
+			wantPeerDeps: map[string]string{"react": "^18.0.0"},
+			wantPeerMeta: nil,
+		},
+		{
+			name: "peerDependenciesMeta primitive top-level value safely ignored",
+			rawJSON: `{
+				"name": "meta-prim",
+				"version": "1.0.0",
+				"peerDependenciesMeta": true
+			}`,
+			wantPeerDeps: nil,
+			wantPeerMeta: nil,
+		},
+		{
+			name: "peerDependenciesMeta malformed entries skipped while valid entries preserved",
+			rawJSON: `{
+				"name": "mixed-meta",
+				"version": "1.0.0",
+				"peerDependencies": {
+					"react": "^18.0.0",
+					"react-dom": "^18.0.0",
+					"vue": "^3.0.0"
+				},
+				"peerDependenciesMeta": {
+					"": {"optional": true},
+					"   ": {"optional": true},
+					"null-entry": null,
+					"bool-entry": true,
+					"num-entry": 42,
+					"str-entry": "optional",
+					"arr-entry": [],
+					"wrong-field-type": {"optional": "yes"},
+					" react ": {"optional": true, "extraField": "ignored"},
+					"react-dom": {"optional": false},
+					"vue": {"optional": true}
+				}
+			}`,
+			wantPeerDeps: map[string]string{
+				"react":     "^18.0.0",
+				"react-dom": "^18.0.0",
+				"vue":       "^3.0.0",
+			},
+			wantPeerMeta: map[string]registry.PeerDepMeta{
+				"react": {Optional: true},
+				"vue":   {Optional: true},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var vm registry.VersionMeta
+			err := json.Unmarshal([]byte(tc.rawJSON), &vm)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("json.Unmarshal expected error, got nil (vm=%+v)", vm)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("json.Unmarshal failed: %v", err)
+			}
+			if !reflect.DeepEqual(vm.PeerDependencies, tc.wantPeerDeps) {
+				t.Errorf("vm.PeerDependencies = %#v, want %#v", vm.PeerDependencies, tc.wantPeerDeps)
+			}
+			if !reflect.DeepEqual(vm.PeerDependenciesMeta, tc.wantPeerMeta) {
+				t.Errorf("vm.PeerDependenciesMeta = %#v, want %#v", vm.PeerDependenciesMeta, tc.wantPeerMeta)
+			}
+		})
+	}
+}
+
+func TestAbbreviatedMetadataPeerDependenciesEndToEnd(t *testing.T) {
+	abbreviatedPayload := `{
+		"name": "@testing-library/react",
+		"dist-tags": {"latest": "16.0.1"},
+		"versions": {
+			"16.0.0": {
+				"name": "@testing-library/react",
+				"version": "16.0.0",
+				"dependencies": {"@babel/runtime": "^7.12.5"},
+				"peerDependencies": {
+					"react": "^18.0.0",
+					"react-dom": "^18.0.0"
+				},
+				"peerDependenciesMeta": {
+					"react": {"optional": false},
+					"@types/react-dom": {"optional": true}
+				},
+				"dist": {
+					"tarball": "https://example.invalid/rtl-16.0.0.tgz",
+					"integrity": "sha512-rtl1600=="
+				}
+			},
+			"16.0.1": {
+				"name": "@testing-library/react",
+				"version": "16.0.1",
+				"dependencies": {"@babel/runtime": "^7.12.5"},
+				"peerDependencies": {
+					"@types/react": "^18.0.0",
+					"react": "^18.0.0",
+					"react-dom": "^18.0.0"
+				},
+				"peerDependenciesMeta": {
+					"@types/react": {"optional": true},
+					"broken": "not-an-object"
+				},
+				"dist": {
+					"tarball": "https://example.invalid/rtl-16.0.1.tgz",
+					"integrity": "sha512-rtl1601=="
+				}
+			}
+		}
+	}`
+
+	versionPayload := `{
+		"name": "@testing-library/react",
+		"version": "16.0.1",
+		"peerDependencies": {
+			"@types/react": "^18.0.0",
+			"react": "^18.0.0",
+			"react-dom": "^18.0.0"
+		},
+		"peerDependenciesMeta": {
+			"@types/react": {"optional": true},
+			"react": {"optional": false}
+		},
+		"dist": {
+			"tarball": "https://example.invalid/rtl-16.0.1.tgz",
+			"integrity": "sha512-rtl1601=="
+		}
+	}`
+
+	var gotAccept []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAccept = append(gotAccept, r.Header.Get("Accept"))
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.EscapedPath() {
+		case "/@testing-library%2freact":
+			w.Header().Set("ETag", `"rtl-etag"`)
+			_, _ = w.Write([]byte(abbreviatedPayload))
+		case "/@testing-library%2freact/16.0.1":
+			_, _ = w.Write([]byte(versionPayload))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	client := registry.NewClient(srv.URL, cacheDir)
+	ctx := context.Background()
+
+	meta, err := client.FetchPackageMeta(ctx, "@testing-library/react")
+	if err != nil {
+		t.Fatalf("FetchPackageMeta failed: %v", err)
+	}
+
+	v1600, ok := meta.Versions["16.0.0"]
+	if !ok {
+		t.Fatalf("missing version 16.0.0")
+	}
+	wantPeers1600 := map[string]string{"react": "^18.0.0", "react-dom": "^18.0.0"}
+	if !reflect.DeepEqual(v1600.PeerDependencies, wantPeers1600) {
+		t.Errorf("16.0.0 PeerDependencies = %#v, want %#v", v1600.PeerDependencies, wantPeers1600)
+	}
+	wantMeta1600 := map[string]registry.PeerDepMeta{"@types/react-dom": {Optional: true}}
+	if !reflect.DeepEqual(v1600.PeerDependenciesMeta, wantMeta1600) {
+		t.Errorf("16.0.0 PeerDependenciesMeta = %#v, want %#v", v1600.PeerDependenciesMeta, wantMeta1600)
+	}
+
+	v1601, ok := meta.Versions["16.0.1"]
+	if !ok {
+		t.Fatalf("missing version 16.0.1")
+	}
+	wantPeers1601 := map[string]string{
+		"@types/react": "^18.0.0",
+		"react":        "^18.0.0",
+		"react-dom":    "^18.0.0",
+	}
+	if !reflect.DeepEqual(v1601.PeerDependencies, wantPeers1601) {
+		t.Errorf("16.0.1 PeerDependencies = %#v, want %#v", v1601.PeerDependencies, wantPeers1601)
+	}
+	wantMeta1601 := map[string]registry.PeerDepMeta{"@types/react": {Optional: true}}
+	if !reflect.DeepEqual(v1601.PeerDependenciesMeta, wantMeta1601) {
+		t.Errorf("16.0.1 PeerDependenciesMeta = %#v, want %#v", v1601.PeerDependenciesMeta, wantMeta1601)
+	}
+
+	// Verify FetchVersionMeta also parses and caches PeerDependencies & PeerDependenciesMeta.
+	vm1, err := client.FetchVersionMeta(ctx, "@testing-library/react", "16.0.1")
+	if err != nil {
+		t.Fatalf("FetchVersionMeta (network) failed: %v", err)
+	}
+	if !reflect.DeepEqual(vm1.PeerDependencies, wantPeers1601) {
+		t.Errorf("FetchVersionMeta PeerDependencies = %#v, want %#v", vm1.PeerDependencies, wantPeers1601)
+	}
+	if !reflect.DeepEqual(vm1.PeerDependenciesMeta, wantMeta1601) {
+		t.Errorf("FetchVersionMeta PeerDependenciesMeta = %#v, want %#v", vm1.PeerDependenciesMeta, wantMeta1601)
+	}
+
+	// Second call hits cache and must preserve PeerDependencies & normalized PeerDependenciesMeta.
+	vm2, err := client.FetchVersionMeta(ctx, "@testing-library/react", "16.0.1")
+	if err != nil {
+		t.Fatalf("FetchVersionMeta (cached) failed: %v", err)
+	}
+	if !reflect.DeepEqual(vm2.PeerDependencies, wantPeers1601) || !reflect.DeepEqual(vm2.PeerDependenciesMeta, wantMeta1601) {
+		t.Errorf("cached FetchVersionMeta mismatch: peers=%#v meta=%#v", vm2.PeerDependencies, vm2.PeerDependenciesMeta)
+	}
+
+	for i, acc := range gotAccept {
+		if acc != registry.AbbreviatedAcceptHeader {
+			t.Errorf("request %d Accept = %q, want %q", i+1, acc, registry.AbbreviatedAcceptHeader)
+		}
+	}
+}

@@ -59,21 +59,29 @@ func (d Dist) EffectiveIntegrity() string {
 	return "sha1-" + base64.StdEncoding.EncodeToString(raw)
 }
 
+// PeerDepMeta holds optional metadata for a peer dependency declaration.
+type PeerDepMeta struct {
+	Optional bool `json:"optional,omitempty" toml:"optional,omitempty"`
+}
+
 // VersionMeta describes a single published version of an npm package.
 type VersionMeta struct {
-	Name                 string            `json:"name"`
-	Version              string            `json:"version"`
-	Dependencies         map[string]string `json:"dependencies,omitempty"`
-	OptionalDependencies map[string]string `json:"optionalDependencies,omitempty"`
-	OS                   []string          `json:"os,omitempty"`
-	CPU                  []string          `json:"cpu,omitempty"`
-	Libc                 []string          `json:"libc,omitempty"`
-	Dist                 Dist              `json:"dist"`
-	Bin                  map[string]string `json:"-"`
+	Name                 string                 `json:"name"`
+	Version              string                 `json:"version"`
+	Dependencies         map[string]string      `json:"dependencies,omitempty"`
+	OptionalDependencies map[string]string      `json:"optionalDependencies,omitempty"`
+	PeerDependencies     map[string]string      `json:"peerDependencies,omitempty"`
+	PeerDependenciesMeta map[string]PeerDepMeta `json:"peerDependenciesMeta,omitempty"`
+	OS                   []string               `json:"os,omitempty"`
+	CPU                  []string               `json:"cpu,omitempty"`
+	Libc                 []string               `json:"libc,omitempty"`
+	Dist                 Dist                   `json:"dist"`
+	Bin                  map[string]string      `json:"-"`
 }
 
 // UnmarshalJSON decodes a VersionMeta object, normalizing the polymorphic npm
-// "bin", "dependencies", "optionalDependencies", "os", "cpu", and "libc" fields.
+// "bin", "dependencies", "optionalDependencies", "peerDependencies",
+// "peerDependenciesMeta", "os", "cpu", and "libc" fields.
 func (v *VersionMeta) UnmarshalJSON(data []byte) error {
 	trimmed := bytes.TrimSpace(data)
 	if bytes.Equal(trimmed, []byte("null")) {
@@ -85,6 +93,8 @@ func (v *VersionMeta) UnmarshalJSON(data []byte) error {
 		Version              string          `json:"version"`
 		Dependencies         json.RawMessage `json:"dependencies"`
 		OptionalDependencies json.RawMessage `json:"optionalDependencies"`
+		PeerDependencies     json.RawMessage `json:"peerDependencies"`
+		PeerDependenciesMeta json.RawMessage `json:"peerDependenciesMeta"`
 		OS                   json.RawMessage `json:"os"`
 		CPU                  json.RawMessage `json:"cpu"`
 		Libc                 json.RawMessage `json:"libc"`
@@ -104,6 +114,13 @@ func (v *VersionMeta) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
+
+	peerDeps, err := parseDependencies(raw.PeerDependencies)
+	if err != nil {
+		return err
+	}
+
+	peerDepsMeta := parsePeerDependenciesMeta(raw.PeerDependenciesMeta)
 
 	osList, err := parseStringOrSlice(raw.OS)
 	if err != nil {
@@ -130,6 +147,8 @@ func (v *VersionMeta) UnmarshalJSON(data []byte) error {
 		Version:              raw.Version,
 		Dependencies:         deps,
 		OptionalDependencies: optDeps,
+		PeerDependencies:     peerDeps,
+		PeerDependenciesMeta: peerDepsMeta,
 		OS:                   osList,
 		CPU:                  cpuList,
 		Libc:                 libcList,
@@ -137,6 +156,41 @@ func (v *VersionMeta) UnmarshalJSON(data []byte) error {
 		Bin:                  binMap,
 	}
 	return nil
+}
+
+func parsePeerDependenciesMeta(raw json.RawMessage) map[string]PeerDepMeta {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
+		return nil
+	}
+
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawMap); err != nil {
+		return nil
+	}
+
+	out := make(map[string]PeerDepMeta)
+	for name, entryRaw := range rawMap {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		entryTrimmed := bytes.TrimSpace(entryRaw)
+		if len(entryTrimmed) == 0 || entryTrimmed[0] != '{' {
+			continue
+		}
+		var meta PeerDepMeta
+		if err := json.Unmarshal(entryTrimmed, &meta); err != nil {
+			continue
+		}
+		if meta.Optional {
+			out[name] = PeerDepMeta{Optional: true}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func parseStringOrSlice(raw json.RawMessage) ([]string, error) {

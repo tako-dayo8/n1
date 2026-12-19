@@ -974,12 +974,22 @@ func TestPackageJSONRoundTripPreservesExtraKeys(t *testing.T) {
 	}
 	wantExtraKeys := []string{
 		"customBool", "customNested", "customNull", "customNum",
-		"exports", "files", "keywords", "license", "main", "peerDependencies", "type",
+		"exports", "files", "keywords", "license", "main", "type",
 	}
 	for _, k := range wantExtraKeys {
 		if _, ok := pkg.Extra[k]; !ok {
 			t.Errorf("missing expected Extra key %q", k)
 		}
+	}
+	if _, ok := pkg.Extra["peerDependencies"]; ok {
+		t.Errorf("peerDependencies is a known key and must not appear in Extra: %#v", pkg.Extra)
+	}
+	wantPeers := map[string]string{
+		"react":      ">=18 <22",
+		"typescript": ">=5.0.0",
+	}
+	if !reflect.DeepEqual(pkg.PeerDependencies, wantPeers) {
+		t.Errorf("PeerDependencies = %#v, want %#v", pkg.PeerDependencies, wantPeers)
 	}
 
 	// Step 2: Modify Dependencies (add, update, remove) and WritePackageJSON.
@@ -1006,6 +1016,12 @@ func TestPackageJSONRoundTripPreservesExtraKeys(t *testing.T) {
 	wantOpt := map[string]string{"fsevents": "^2.3.3"}
 	if !reflect.DeepEqual(roundTripped.OptionalDependencies, wantOpt) {
 		t.Errorf("OptionalDependencies = %#v, want %#v", roundTripped.OptionalDependencies, wantOpt)
+	}
+	if !reflect.DeepEqual(roundTripped.PeerDependencies, wantPeers) {
+		t.Errorf("PeerDependencies after round-trip = %#v, want %#v", roundTripped.PeerDependencies, wantPeers)
+	}
+	if _, ok := roundTripped.Extra["peerDependencies"]; ok {
+		t.Errorf("roundTripped.Extra must not contain known key peerDependencies")
 	}
 
 	// Compare semantic JSON equality of every preserved Extra key against original.
@@ -1114,24 +1130,31 @@ func TestPackageJSONDeterministicOrderingAndNoDuplicateKeys(t *testing.T) {
 			OptionalDependencies: map[string]string{
 				"fsevents": "^2.3.3",
 			},
+			PeerDependencies: map[string]string{
+				"react": ">=18 <22",
+			},
+			PeerDependenciesMeta: map[string]project.PeerDepMeta{
+				"react": {Optional: true},
+			},
 			Engines: &project.Engines{Node: ">=18 <22"},
 			Bin:     "./bin/cli.js",
 			Extra: map[string]json.RawMessage{
 				// Unknown keys in intentionally unsorted order.
-				"zebra":            json.RawMessage(`"last"`),
-				"type":             json.RawMessage(`"module"`),
-				"alpha":            json.RawMessage(`"first-extra"`),
-				"main":             json.RawMessage(`"./index.js"`),
-				"exports":          json.RawMessage(`{".":"./index.js"}`),
-				"peerDependencies": json.RawMessage(`{"react":">=18 <22"}`),
-				"files":            json.RawMessage(`["dist"]`),
-				"license":          json.RawMessage(`"MPL-2.0"`),
-				"keywords":         json.RawMessage(`["n1"]`),
+				"zebra":    json.RawMessage(`"last"`),
+				"type":     json.RawMessage(`"module"`),
+				"alpha":    json.RawMessage(`"first-extra"`),
+				"main":     json.RawMessage(`"./index.js"`),
+				"exports":  json.RawMessage(`{".":"./index.js"}`),
+				"files":    json.RawMessage(`["dist"]`),
+				"license":  json.RawMessage(`"MPL-2.0"`),
+				"keywords": json.RawMessage(`["n1"]`),
 				// Colliding known key names that MUST be ignored (no duplicates).
 				"name":                 json.RawMessage(`"shadow-name"`),
 				"version":              json.RawMessage(`"9.9.9"`),
 				"dependencies":         json.RawMessage(`{"evil":"1.0.0"}`),
 				"optionalDependencies": json.RawMessage(`{"evil-opt":"1.0.0"}`),
+				"peerDependencies":     json.RawMessage(`{"evil-peer":"1.0.0"}`),
+				"peerDependenciesMeta": json.RawMessage(`{"evil-peer":{"optional":true}}`),
 				"engines":              json.RawMessage(`{"node":">=99"}`),
 				"bin":                  json.RawMessage(`"./shadow.js"`),
 			},
@@ -1157,6 +1180,8 @@ func TestPackageJSONDeterministicOrderingAndNoDuplicateKeys(t *testing.T) {
 			"dependencies",
 			"devDependencies",
 			"optionalDependencies",
+			"peerDependencies",
+			"peerDependenciesMeta",
 			"engines",
 			"bin",
 			// Non-colliding Extra keys in alphabetical order:
@@ -1166,7 +1191,6 @@ func TestPackageJSONDeterministicOrderingAndNoDuplicateKeys(t *testing.T) {
 			"keywords",
 			"license",
 			"main",
-			"peerDependencies",
 			"type",
 			"zebra",
 		}
@@ -1184,6 +1208,12 @@ func TestPackageJSONDeterministicOrderingAndNoDuplicateKeys(t *testing.T) {
 		}
 		if _, hasEvil := readBack.Dependencies["evil"]; hasEvil {
 			t.Errorf("colliding Extra dependencies leaked into output: %#v", readBack.Dependencies)
+		}
+		if _, hasEvil := readBack.PeerDependencies["evil-peer"]; hasEvil {
+			t.Errorf("colliding Extra peerDependencies leaked into output: %#v", readBack.PeerDependencies)
+		}
+		if _, hasEvil := readBack.PeerDependenciesMeta["evil-peer"]; hasEvil {
+			t.Errorf("colliding Extra peerDependenciesMeta leaked into output: %#v", readBack.PeerDependenciesMeta)
 		}
 
 		// Verify deterministic byte-for-byte output across repeated writes.
@@ -1260,6 +1290,163 @@ func TestPackageJSONDeterministicOrderingAndNoDuplicateKeys(t *testing.T) {
 		}
 		if err := project.WritePackageJSON(dir, pkg); err == nil {
 			t.Fatalf("WritePackageJSON expected error for invalid Extra JSON, got nil")
+		}
+	})
+}
+
+func TestPackageJSONPeerDependenciesAndMeta(t *testing.T) {
+	t.Run("round-trip preserves PeerDependencies, PeerDependenciesMeta, and Extra keys", func(t *testing.T) {
+		dir := t.TempDir()
+		raw := `{
+  "name": "peer-lib",
+  "version": "1.0.0",
+  "type": "module",
+  "dependencies": {
+    "clsx": "^2.1.0"
+  },
+  "peerDependencies": {
+    "react": ">=18 <20",
+    "react-dom": ">=18 <20",
+    "@types/react": ">=18"
+  },
+  "peerDependenciesMeta": {
+    "@types/react": {
+      "optional": true
+    },
+    "react": {
+      "optional": false
+    }
+  },
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "sideEffects": false
+}
+`
+		writeFile(t, filepath.Join(dir, project.PackageJSONFile), raw)
+
+		got, err := project.ReadPackageJSON(dir)
+		if err != nil {
+			t.Fatalf("ReadPackageJSON failed: %v", err)
+		}
+		wantPeers := map[string]string{
+			"react":        ">=18 <20",
+			"react-dom":    ">=18 <20",
+			"@types/react": ">=18",
+		}
+		wantPeerMeta := map[string]project.PeerDepMeta{
+			"@types/react": {Optional: true},
+			"react":        {Optional: false},
+		}
+		if !reflect.DeepEqual(got.PeerDependencies, wantPeers) {
+			t.Fatalf("PeerDependencies = %#v, want %#v", got.PeerDependencies, wantPeers)
+		}
+		if !reflect.DeepEqual(got.PeerDependenciesMeta, wantPeerMeta) {
+			t.Fatalf("PeerDependenciesMeta = %#v, want %#v", got.PeerDependenciesMeta, wantPeerMeta)
+		}
+		for _, known := range []string{"peerDependencies", "peerDependenciesMeta"} {
+			if _, exists := got.Extra[known]; exists {
+				t.Errorf("known key %q must not appear in Extra: %#v", known, got.Extra)
+			}
+		}
+		for _, extraKey := range []string{"type", "exports", "sideEffects"} {
+			if _, exists := got.Extra[extraKey]; !exists {
+				t.Errorf("expected unknown key %q in Extra", extraKey)
+			}
+		}
+
+		// Modify regular dependencies and write back; peer fields and Extra must be preserved.
+		got.Dependencies["tailwind-merge"] = "^2.5.0"
+		if err := project.WritePackageJSON(dir, got); err != nil {
+			t.Fatalf("WritePackageJSON failed: %v", err)
+		}
+
+		rawAfter, err := os.ReadFile(filepath.Join(dir, project.PackageJSONFile))
+		if err != nil {
+			t.Fatalf("ReadFile after write: %v", err)
+		}
+		if strings.Contains(string(rawAfter), `\u003c`) || strings.Contains(string(rawAfter), `\u003e`) {
+			t.Errorf("output must not HTML-escape peerDependencies ranges:\n%s", string(rawAfter))
+		}
+		if !strings.Contains(string(rawAfter), `"react": ">=18 <20"`) {
+			t.Errorf("expected unescaped peer range in output:\n%s", string(rawAfter))
+		}
+
+		after, err := project.ReadPackageJSON(dir)
+		if err != nil {
+			t.Fatalf("ReadPackageJSON after write failed: %v", err)
+		}
+		if !reflect.DeepEqual(after.PeerDependencies, wantPeers) {
+			t.Errorf("PeerDependencies after round-trip = %#v, want %#v", after.PeerDependencies, wantPeers)
+		}
+		if !reflect.DeepEqual(after.PeerDependenciesMeta, wantPeerMeta) {
+			t.Errorf("PeerDependenciesMeta after round-trip = %#v, want %#v", after.PeerDependenciesMeta, wantPeerMeta)
+		}
+		if after.Dependencies["tailwind-merge"] != "^2.5.0" {
+			t.Errorf("modified dependency missing after round-trip: %#v", after.Dependencies)
+		}
+		for _, extraKey := range []string{"type", "exports", "sideEffects"} {
+			if _, exists := after.Extra[extraKey]; !exists {
+				t.Errorf("unknown key %q lost from Extra after round-trip", extraKey)
+			}
+		}
+		for _, known := range []string{"peerDependencies", "peerDependenciesMeta"} {
+			if _, exists := after.Extra[known]; exists {
+				t.Errorf("known key %q leaked into Extra after round-trip", known)
+			}
+		}
+	})
+
+	t.Run("omits empty peerDependencies and peerDependenciesMeta on write", func(t *testing.T) {
+		dir := t.TempDir()
+		pkg := &project.PackageJSON{
+			Name:                 "no-peers",
+			Version:              "1.0.0",
+			PeerDependencies:     map[string]string{},
+			PeerDependenciesMeta: map[string]project.PeerDepMeta{},
+		}
+		if err := project.WritePackageJSON(dir, pkg); err != nil {
+			t.Fatalf("WritePackageJSON failed: %v", err)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, project.PackageJSONFile))
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		if strings.Contains(string(data), "peerDependencies") {
+			t.Errorf("expected empty peerDependencies/peerDependenciesMeta to be omitted, got:\n%s", string(data))
+		}
+	})
+
+	t.Run("rejects invalid peerDependencies and peerDependenciesMeta types", func(t *testing.T) {
+		cases := []struct {
+			name string
+			json string
+		}{
+			{
+				name: "peerDependencies as array",
+				json: `{"name":"bad","peerDependencies":["react"]}`,
+			},
+			{
+				name: "peerDependencies with non-string value",
+				json: `{"name":"bad","peerDependencies":{"react":18}}`,
+			},
+			{
+				name: "peerDependenciesMeta as array",
+				json: `{"name":"bad","peerDependenciesMeta":["react"]}`,
+			},
+			{
+				name: "peerDependenciesMeta with non-boolean optional",
+				json: `{"name":"bad","peerDependenciesMeta":{"react":{"optional":"yes"}}}`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				writeFile(t, filepath.Join(dir, project.PackageJSONFile), tc.json)
+				if _, err := project.ReadPackageJSON(dir); err == nil {
+					t.Fatalf("ReadPackageJSON(%s) expected error, got nil", tc.name)
+				}
+			})
 		}
 	})
 }
