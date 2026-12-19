@@ -364,7 +364,7 @@ func TestUpdateEmptyManifestAndValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("nil_manager_nil_config_and_cancelled_context", func(t *testing.T) {
+	t.Run("nil_manager_nil_config_and_canceled_context", func(t *testing.T) {
 		var nilMgr *globalpkg.Manager
 		if _, err := nilMgr.Update(context.Background(), nil); err == nil {
 			t.Error("expected error for nil manager")

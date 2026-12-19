@@ -3,7 +3,6 @@ package resolver_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -1634,7 +1633,7 @@ func TestResolveGraphWithOptionsPreferredAndAvoidRanges(t *testing.T) {
 }
 
 func TestResolvePeerContextCancellation(t *testing.T) {
-	t.Run("cancelled before start", func(t *testing.T) {
+	t.Run("canceled before start", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
@@ -1651,7 +1650,7 @@ func TestResolvePeerContextCancellation(t *testing.T) {
 		}
 	})
 
-	t.Run("cancelled during root peer metadata fetch", func(t *testing.T) {
+	t.Run("canceled during root peer metadata fetch", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -1676,7 +1675,7 @@ func TestResolvePeerContextCancellation(t *testing.T) {
 		}
 	})
 
-	t.Run("cancelled during package peer metadata fetch", func(t *testing.T) {
+	t.Run("canceled during package peer metadata fetch", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -1703,7 +1702,7 @@ func TestResolvePeerContextCancellation(t *testing.T) {
 		}
 	})
 
-	t.Run("cancelled during dist-tag peer satisfaction metadata fetch", func(t *testing.T) {
+	t.Run("canceled during dist-tag peer satisfaction metadata fetch", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -1774,8 +1773,8 @@ func TestResolveWarningsOrderingNonPeerThenPeer(t *testing.T) {
 	if !strings.HasPrefix(res.Warnings[0], "skipped optional dependency missing-opt") {
 		t.Errorf("Warnings[0] = %q, want skipped optional dependency warning first", res.Warnings[0])
 	}
-	wantPeer1 := fmt.Sprintf("warning: unmet peer dependency: pkg-a@1.0.0 expects react@^17.0.0, but 18.3.1 is installed")
-	wantPeer2 := fmt.Sprintf("warning: unmet peer dependency: pkg-z@1.0.0 expects react@^19.0.0, but 18.3.1 is installed")
+	wantPeer1 := "warning: unmet peer dependency: pkg-a@1.0.0 expects react@^17.0.0, but 18.3.1 is installed"
+	wantPeer2 := "warning: unmet peer dependency: pkg-z@1.0.0 expects react@^19.0.0, but 18.3.1 is installed"
 	if res.Warnings[1] != wantPeer1 || res.Warnings[2] != wantPeer2 {
 		t.Errorf("peer warnings order:\ngot:  %v\nwant: [%q %q]", res.Warnings[1:], wantPeer1, wantPeer2)
 	}

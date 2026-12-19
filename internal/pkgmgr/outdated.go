@@ -123,7 +123,7 @@ func (m *Manager) Outdated(ctx context.Context, startDir string, pkgs []string) 
 			wanted := strings.TrimSpace(wantedVM.Version)
 			latest := strings.TrimSpace(latestVM.Version)
 
-			if current == wanted && current == latest {
+			if current == wanted && wanted == latest {
 				return nil
 			}
 

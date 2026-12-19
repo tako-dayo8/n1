@@ -367,7 +367,7 @@ func TestCheckPath(t *testing.T) {
 		t.Parallel()
 		env := newHealthyEnv(t)
 		binDir := env.cfg.BinDir()
-		env.runner.PathEnv = func() string { return "/usr/local/bin:" + binDir }
+		env.runner.PathEnv = func() string { return "/usr/local/bin" + string(os.PathListSeparator) + binDir }
 		env.runner.LookPath = func(file string) (string, error) {
 			switch file {
 			case "node":
