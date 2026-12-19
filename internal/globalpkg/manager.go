@@ -181,11 +181,6 @@ func (m *Manager) Add(ctx context.Context, specs []string) (*AddResult, error) {
 		}
 	}
 
-	batchNames := make(map[string]bool, len(orderedSpecs))
-	for _, ps := range orderedSpecs {
-		batchNames[ps.name] = true
-	}
-
 	m.progressf("Resolving %d global package(s)...\n", len(orderedSpecs))
 
 	prefetched := make(map[string]*registry.PackageMeta)
@@ -205,7 +200,7 @@ func (m *Manager) Add(ctx context.Context, specs []string) (*AddResult, error) {
 				}
 				prefetched[ps.name] = meta
 			}
-			vm, err := resolver.MatchVersion("latest", meta)
+			vm, err := resolver.MatchVersion("", meta)
 			if err != nil {
 				return nil, fmt.Errorf("resolve latest version for %q: %w", ps.name, err)
 			}
@@ -225,59 +220,138 @@ func (m *Manager) Add(ctx context.Context, specs []string) (*AddResult, error) {
 			}
 		}
 
-		res, err := resolver.Resolve(ctx, fetcher, map[string]string{ps.name: resolveRange}, conc)
+		plan, lockPkgs, err := m.planSinglePackage(
+			ctx,
+			fetcher,
+			st,
+			host,
+			conc,
+			ps.name,
+			declaredSpec,
+			resolveRange,
+			existingByName,
+		)
 		if err != nil {
 			return nil, err
 		}
-		for _, w := range res.Warnings {
-			m.progressf("Warning: %s\n", w)
-		}
+		plans = append(plans, plan)
+		allLockPkgs = append(allLockPkgs, lockPkgs...)
+	}
 
-		resolvedVer := strings.TrimSpace(res.RootResolved[ps.name])
-		if resolvedVer == "" {
-			return nil, fmt.Errorf("resolved empty version for %q", ps.name)
-		}
-		rootPkg, ok := res.Packages[lockfile.PackageKey(ps.name, resolvedVer)]
-		if !ok {
-			return nil, fmt.Errorf("resolved root package %s@%s missing from dependency graph", ps.name, resolvedVer)
-		}
+	downloaded, err := m.stageAndCommitPlans(
+		ctx,
+		reg,
+		st,
+		lnk,
+		conc,
+		host,
+		plans,
+		allLockPkgs,
+		existingByName,
+		oldBinOwner,
+	)
+	if err != nil {
+		return nil, err
+	}
 
-		bins := extractPackageBins(rootPkg.Bin)
-		targetDir, err := safePackageDir(m.Config.GlobalPackagesDir(), ps.name)
-		if err != nil {
-			return nil, err
-		}
+	installed := make([]InstalledEntry, 0, len(plans))
+	for _, p := range plans {
+		installed = append(installed, cloneEntry(p.entry))
+	}
+	slices.SortFunc(installed, func(a, b InstalledEntry) int {
+		return strings.Compare(a.Name, b.Name)
+	})
 
-		lf := buildLockfile(ps.name, declaredSpec, res)
-		graph, report, err := pkgmgr.BuildLinkerGraph(lf.Root.Resolved, lf.Packages, st, host)
-		if err != nil {
-			return nil, err
-		}
-		for _, pkg := range lf.Packages {
-			if _, ok := graph.Packages[lockfile.PackageKey(pkg.Name, pkg.Version)]; ok {
-				allLockPkgs = append(allLockPkgs, pkg)
-			}
-		}
+	return &AddResult{
+		Installed:  installed,
+		Downloaded: downloaded,
+	}, nil
+}
 
-		var prev *InstalledEntry
-		if old, exists := existingByName[ps.name]; exists {
-			cp := cloneEntry(old)
-			prev = &cp
-		}
+func (m *Manager) planSinglePackage(
+	ctx context.Context,
+	fetcher resolver.MetaFetcher,
+	st *store.Store,
+	host platform.Platform,
+	conc int,
+	pkgName string,
+	declaredSpec string,
+	resolveRange string,
+	existingByName map[string]InstalledEntry,
+) (*stagedPlan, []lockfile.Package, error) {
+	res, err := resolver.ResolveGraph(ctx, fetcher, resolver.RootDeps{
+		Required: map[string]string{pkgName: resolveRange},
+	}, conc)
+	if err != nil {
+		return nil, nil, err
+	}
+	m.emitWarnings(res.Warnings)
 
-		plans = append(plans, &stagedPlan{
-			entry: InstalledEntry{
-				Name:    ps.name,
-				Spec:    declaredSpec,
-				Version: resolvedVer,
-				Bins:    bins,
-			},
-			prevEntry: prev,
-			lockfile:  lf,
-			graph:     graph,
-			report:    report,
-			targetDir: targetDir,
-		})
+	resolvedVer := strings.TrimSpace(res.RootResolved[pkgName])
+	if resolvedVer == "" {
+		return nil, nil, fmt.Errorf("resolved empty version for %q", pkgName)
+	}
+	rootPkg, ok := res.Packages[lockfile.PackageKey(pkgName, resolvedVer)]
+	if !ok {
+		return nil, nil, fmt.Errorf("resolved root package %s@%s missing from dependency graph", pkgName, resolvedVer)
+	}
+
+	bins := extractPackageBins(rootPkg.Bin)
+	targetDir, err := safePackageDir(m.Config.GlobalPackagesDir(), pkgName)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	lf := buildLockfile(pkgName, declaredSpec, res)
+	graph, report, err := pkgmgr.BuildLinkerGraph(lf.Root.Resolved, lf.Packages, st, host)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	lockPkgs := make([]lockfile.Package, 0, len(graph.Packages))
+	for _, pkg := range lf.Packages {
+		if _, ok := graph.Packages[lockfile.PackageKey(pkg.Name, pkg.Version)]; ok {
+			lockPkgs = append(lockPkgs, pkg)
+		}
+	}
+
+	var prev *InstalledEntry
+	if old, exists := existingByName[pkgName]; exists {
+		cp := cloneEntry(old)
+		prev = &cp
+	}
+
+	plan := &stagedPlan{
+		entry: InstalledEntry{
+			Name:    pkgName,
+			Spec:    declaredSpec,
+			Version: resolvedVer,
+			Bins:    bins,
+		},
+		prevEntry: prev,
+		lockfile:  lf,
+		graph:     graph,
+		report:    report,
+		targetDir: targetDir,
+	}
+	return plan, lockPkgs, nil
+}
+
+func (m *Manager) stageAndCommitPlans(
+	ctx context.Context,
+	reg *registry.Client,
+	st *store.Store,
+	lnk linker.Linker,
+	conc int,
+	host platform.Platform,
+	plans []*stagedPlan,
+	allLockPkgs []lockfile.Package,
+	existingByName map[string]InstalledEntry,
+	oldBinOwner map[string]string,
+) (int, error) {
+	batchNames := make(map[string]bool, len(plans))
+	for _, p := range plans {
+		batchNames[p.entry.Name] = true
 	}
 
 	// Pre-validate all declared bin names (validity, reserved names, conflicts, unmanaged files).
@@ -286,37 +360,37 @@ func (m *Manager) Add(ctx context.Context, specs []string) (*AddResult, error) {
 	for _, p := range plans {
 		for _, cmd := range p.entry.Bins {
 			if err := validateBinName(cmd); err != nil {
-				return nil, fmt.Errorf("package %q: %w", p.entry.Name, err)
+				return 0, fmt.Errorf("package %q: %w", p.entry.Name, err)
 			}
 			if isReservedBinName(cmd) {
-				return nil, fmt.Errorf("package %q declares reserved binary %q: %w", p.entry.Name, cmd, ErrReservedBinName)
+				return 0, fmt.Errorf("package %q declares reserved binary %q: %w", p.entry.Name, cmd, ErrReservedBinName)
 			}
 
 			key := binLookupKey(cmd)
 			if otherPkg, dup := batchBinOwner[key]; dup {
-				return nil, fmt.Errorf("binary %q is declared by both %q and %q: %w", cmd, otherPkg, p.entry.Name, ErrBinConflict)
+				return 0, fmt.Errorf("binary %q is declared by both %q and %q: %w", cmd, otherPkg, p.entry.Name, ErrBinConflict)
 			}
 			batchBinOwner[key] = p.entry.Name
 
 			owner, managed := oldBinOwner[key]
 			if managed && owner != p.entry.Name && !batchNames[owner] {
-				return nil, fmt.Errorf("binary %q is already owned by global package %q: %w", cmd, owner, ErrBinConflict)
+				return 0, fmt.Errorf("binary %q is already owned by global package %q: %w", cmd, owner, ErrBinConflict)
 			}
 			if !managed {
 				entryPath := binEntryPath(binDir, cmd)
 				if _, statErr := os.Lstat(entryPath); statErr == nil {
-					return nil, fmt.Errorf("binary %q already exists at %s and is not managed by n1: %w", cmd, entryPath, ErrBinConflict)
+					return 0, fmt.Errorf("binary %q already exists at %s and is not managed by n1: %w", cmd, entryPath, ErrBinConflict)
 				} else if !errors.Is(statErr, os.ErrNotExist) {
-					return nil, fmt.Errorf("check existing bin entry %s: %w", entryPath, statErr)
+					return 0, fmt.Errorf("check existing bin entry %s: %w", entryPath, statErr)
 				}
 			}
 		}
 	}
 
-	// Download any missing tarballs across all requested global packages.
+	// Download any missing tarballs across all staged global packages.
 	downloaded, err := m.downloadMissing(ctx, reg, st, conc, allLockPkgs)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 
 	// Stage each isolated package directory under cfg.TmpDir() before touching global state.
@@ -331,7 +405,7 @@ func (m *Manager) Add(ctx context.Context, specs []string) (*AddResult, error) {
 	for _, p := range plans {
 		stageDir, err := os.MkdirTemp(m.Config.TmpDir(), "global-pkg-*")
 		if err != nil {
-			return nil, fmt.Errorf("create staging directory for %q: %w", p.entry.Name, err)
+			return 0, fmt.Errorf("create staging directory for %q: %w", p.entry.Name, err)
 		}
 		p.stageDir = stageDir
 
@@ -342,14 +416,14 @@ func (m *Manager) Add(ctx context.Context, specs []string) (*AddResult, error) {
 			m.progressf("Linking %s@%s (%d package(s))...\n", p.entry.Name, p.entry.Version, len(p.graph.Packages))
 		}
 		if err := lnk.Link(stageDir, p.graph); err != nil {
-			return nil, fmt.Errorf("link isolated node_modules for %q: %w", p.entry.Name, err)
+			return 0, fmt.Errorf("link isolated node_modules for %q: %w", p.entry.Name, err)
 		}
 		if err := lockfile.Write(stageDir, p.lockfile); err != nil {
-			return nil, fmt.Errorf("write lockfile for %q: %w", p.entry.Name, err)
+			return 0, fmt.Errorf("write lockfile for %q: %w", p.entry.Name, err)
 		}
 		for _, cmd := range p.entry.Bins {
 			if err := verifyStagedBinTarget(stageDir, cmd); err != nil {
-				return nil, fmt.Errorf("package %q: %w", p.entry.Name, err)
+				return 0, fmt.Errorf("package %q: %w", p.entry.Name, err)
 			}
 		}
 	}
@@ -394,7 +468,7 @@ func (m *Manager) Add(ctx context.Context, specs []string) (*AddResult, error) {
 	for _, p := range plans {
 		if err := swapStagedDir(m.Config.TmpDir(), p); err != nil {
 			rollback()
-			return nil, err
+			return 0, err
 		}
 	}
 
@@ -410,7 +484,7 @@ func (m *Manager) Add(ctx context.Context, specs []string) (*AddResult, error) {
 			}
 			if err := installBinEntry(binDir, p.targetDir, cmd); err != nil {
 				rollback()
-				return nil, fmt.Errorf("expose binary %q for %q: %w", cmd, p.entry.Name, err)
+				return 0, fmt.Errorf("expose binary %q for %q: %w", cmd, p.entry.Name, err)
 			}
 		}
 	}
@@ -430,7 +504,7 @@ func (m *Manager) Add(ctx context.Context, specs []string) (*AddResult, error) {
 			touchedOldOwners[p.prevEntry.Name] = *p.prevEntry
 			if _, err := removeBinEntry(binDir, oldCmd); err != nil {
 				rollback()
-				return nil, fmt.Errorf("remove obsolete binary %q for %q: %w", oldCmd, p.entry.Name, err)
+				return 0, fmt.Errorf("remove obsolete binary %q for %q: %w", oldCmd, p.entry.Name, err)
 			}
 		}
 	}
@@ -440,15 +514,10 @@ func (m *Manager) Add(ctx context.Context, specs []string) (*AddResult, error) {
 	for name, entry := range existingByName {
 		updatedByName[name] = entry
 	}
-	installed := make([]InstalledEntry, 0, len(plans))
 	for _, p := range plans {
 		cp := cloneEntry(p.entry)
 		updatedByName[cp.Name] = cp
-		installed = append(installed, cloneEntry(cp))
 	}
-	slices.SortFunc(installed, func(a, b InstalledEntry) int {
-		return strings.Compare(a.Name, b.Name)
-	})
 
 	nextManifest := &Manifest{
 		ManifestVersion: CurrentManifestVersion,
@@ -461,7 +530,7 @@ func (m *Manager) Add(ctx context.Context, specs []string) (*AddResult, error) {
 
 	if err := writeManifest(m.Config.GlobalManifestFile(), nextManifest); err != nil {
 		rollback()
-		return nil, err
+		return 0, err
 	}
 
 	// Clean up backups after commit succeeds.
@@ -471,10 +540,7 @@ func (m *Manager) Add(ctx context.Context, specs []string) (*AddResult, error) {
 		}
 	}
 
-	return &AddResult{
-		Installed:  installed,
-		Downloaded: downloaded,
-	}, nil
+	return downloaded, nil
 }
 
 // Remove uninstalls the specified global packages, deleting their owned bin
@@ -712,6 +778,16 @@ func (m *Manager) progressf(format string, args ...any) {
 	_, _ = fmt.Fprintf(m.ProgressWriter, format, args...)
 }
 
+func (m *Manager) emitWarnings(warnings []string) {
+	for _, w := range warnings {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(w)), "warning:") {
+			m.progressf("%s\n", w)
+			continue
+		}
+		m.progressf("Warning: %s\n", w)
+	}
+}
+
 func swapStagedDir(tmpDir string, p *stagedPlan) error {
 	_, statErr := os.Lstat(p.targetDir)
 	exists := statErr == nil
@@ -780,7 +856,7 @@ func isReservedBinName(cmdName string) bool {
 		}
 	}
 	switch base {
-	case "n1", "n1x", "node":
+	case "n1", "n1x", "node", "npm", "npx":
 		return true
 	default:
 		return false
@@ -887,6 +963,7 @@ func buildLockfile(pkgName, declaredSpec string, res *resolver.Result) *lockfile
 					Bin:                  cloneNonEmptyMap(p.Bin),
 					Dependencies:         cloneNonEmptyMap(p.Dependencies),
 					OptionalDependencies: cloneNonEmptyMap(p.OptionalDependencies),
+					PeerDependencies:     cloneNonEmptyMap(p.PeerDependencies),
 				})
 			}
 		}

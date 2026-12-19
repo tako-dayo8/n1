@@ -83,7 +83,7 @@ func shimBinaryName(name string) string {
 func assertShimsInstalled(t *testing.T, binDir, expectedTarget string) {
 	t.Helper()
 
-	for _, name := range []string{"node", "n1x"} {
+	for _, name := range []string{"node", "n1x", "npm", "npx"} {
 		shimPath := filepath.Join(binDir, shimBinaryName(name))
 		info, err := os.Lstat(shimPath)
 		if err != nil {
@@ -118,17 +118,6 @@ func assertShimsInstalled(t *testing.T, binDir, expectedTarget string) {
 			t.Errorf("expected shim %q to be a regular file on Windows, got mode %v", shimPath, info.Mode())
 		}
 	}
-
-	for _, forbidden := range []string{"npx", "npm"} {
-		for _, candidate := range []string{
-			filepath.Join(binDir, forbidden),
-			filepath.Join(binDir, forbidden+".exe"),
-		} {
-			if _, err := os.Lstat(candidate); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("expected forbidden shim %q NOT to exist, lstat err: %v", candidate, err)
-			}
-		}
-	}
 }
 
 func TestRootHelp(t *testing.T) {
@@ -141,6 +130,11 @@ func TestRootHelp(t *testing.T) {
 		"add",
 		"install",
 		"remove",
+		"update",
+		"outdated",
+		"audit",
+		"cache",
+		"doctor",
 		"run",
 		"x",
 	}
@@ -157,6 +151,9 @@ func TestRootHelp(t *testing.T) {
 	}
 	if registered["use"] {
 		t.Errorf("expected deprecated top-level subcommand \"use\" NOT to be registered on root command")
+	}
+	if registered["up"] {
+		t.Errorf("expected \"up\" NOT to be registered as a top-level subcommand")
 	}
 
 	stdout, stderr, err := executeCmd(cli.Options{}, "--help")
@@ -239,7 +236,7 @@ func TestSetupCommand(t *testing.T) {
 		binDir := filepath.Join(n1Home, "bin")
 		assertShimsInstalled(t, binDir, currentExe)
 
-		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x", binDir)
+		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x, npm, npx", binDir)
 		if !strings.Contains(stdout, wantShimLine) {
 			t.Errorf("expected setup output to contain %q; got:\n%s", wantShimLine, stdout)
 		}
@@ -303,7 +300,7 @@ func TestSetupCommand(t *testing.T) {
 		binDir := filepath.Join(n1Home, "bin")
 		assertShimsInstalled(t, binDir, currentExe)
 
-		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x", binDir)
+		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x, npm, npx", binDir)
 		if !strings.Contains(stdout2, wantShimLine) {
 			t.Errorf("expected second setup output to contain %q; got:\n%s", wantShimLine, stdout2)
 		}
@@ -353,7 +350,7 @@ func TestSetupCommand(t *testing.T) {
 		binDir := filepath.Join(n1Home, "bin")
 		assertShimsInstalled(t, binDir, currentExe)
 
-		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x", binDir)
+		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x, npm, npx", binDir)
 		if !strings.Contains(stdout, wantShimLine) {
 			t.Errorf("expected stdout to contain %q; got:\n%s", wantShimLine, stdout)
 		}
@@ -436,7 +433,7 @@ func TestSetupCommand(t *testing.T) {
 		binDir := filepath.Join(n1Home, "bin")
 		assertShimsInstalled(t, binDir, dummyExe)
 
-		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x", binDir)
+		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x, npm, npx", binDir)
 		if !strings.Contains(stdout, wantShimLine) {
 			t.Errorf("expected setup output to contain %q; got:\n%s", wantShimLine, stdout)
 		}
@@ -457,7 +454,7 @@ func TestSetupCommand(t *testing.T) {
 		}
 
 		binDir := filepath.Join(n1Home, "bin")
-		for _, name := range []string{"node", "n1x"} {
+		for _, name := range []string{"node", "n1x", "npm", "npx"} {
 			shimPath := filepath.Join(binDir, shimBinaryName(name))
 			if _, statErr := os.Lstat(shimPath); !errors.Is(statErr, os.ErrNotExist) {
 				t.Errorf("expected shim %q not to be created on missing ExecutablePath, lstat err: %v", shimPath, statErr)
@@ -1873,7 +1870,7 @@ func TestBinaryE2E(t *testing.T) {
 		binDir := filepath.Join(setupN1Home, "bin")
 		assertShimsInstalled(t, binDir, binPath)
 
-		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x", binDir)
+		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x, npm, npx", binDir)
 		if !strings.Contains(stdout, wantShimLine) {
 			t.Errorf("expected setup stdout to contain %q; got:\n%s", wantShimLine, stdout)
 		}
@@ -1946,7 +1943,7 @@ func TestBinaryE2E(t *testing.T) {
 		binDir := filepath.Join(freshN1Home, "bin")
 		assertShimsInstalled(t, binDir, binPath)
 
-		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x", binDir)
+		wantShimLine := fmt.Sprintf("Installed shims in %s: node, n1x, npm, npx", binDir)
 		if !strings.Contains(stdout, wantShimLine) {
 			t.Errorf("expected stdout to contain %q; got:\n%s", wantShimLine, stdout)
 		}
@@ -2394,7 +2391,7 @@ func TestShimBinaryE2E(t *testing.T) {
 	}
 
 	binDir := filepath.Join(n1Home, "bin")
-	wantShimMsg := fmt.Sprintf("Installed shims in %s: node, n1x", binDir)
+	wantShimMsg := fmt.Sprintf("Installed shims in %s: node, n1x, npm, npx", binDir)
 	if !strings.Contains(setupOut, wantShimMsg) {
 		t.Errorf("expected setup stdout to contain %q; got:\n%s", wantShimMsg, setupOut)
 	}
@@ -3723,7 +3720,7 @@ func TestFullMVPBinaryE2E(t *testing.T) {
 	assertN1HomeDirs(t, n1Home)
 	binDir := filepath.Join(n1Home, "bin")
 	assertShimsInstalled(t, binDir, binPath)
-	if !strings.Contains(setupOut, fmt.Sprintf("Installed shims in %s: node, n1x", binDir)) {
+	if !strings.Contains(setupOut, fmt.Sprintf("Installed shims in %s: node, n1x, npm, npx", binDir)) {
 		t.Errorf("expected setup stdout to mention installed shims; got:\n%s", setupOut)
 	}
 
@@ -3887,7 +3884,7 @@ func TestFullMVPBinaryE2E(t *testing.T) {
 	if ephOut != wantEphOut {
 		t.Errorf("n1x ephemeral-cli@1.0.0 stdout = %q, want %q", ephOut, wantEphOut)
 	}
-	readyMarker := filepath.Join(n1Home, "cache", "x", "ephemeral-cli@1.0.0", ".n1x-ready.v2")
+	readyMarker := filepath.Join(n1Home, "cache", "x", "ephemeral-cli@1.0.0", ".n1x-ready.v3")
 	if _, err := os.Stat(readyMarker); err != nil {
 		t.Errorf("expected ephemeral x cache ready marker %s to exist: %v", readyMarker, err)
 	}

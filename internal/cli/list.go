@@ -61,7 +61,8 @@ func newListCmd(opts Options) *cobra.Command {
 				resolved = lf.Root.Resolved
 			}
 
-			if len(pkg.Dependencies) == 0 && len(pkg.DevDependencies) == 0 && len(pkg.OptionalDependencies) == 0 {
+			if len(pkg.Dependencies) == 0 && len(pkg.DevDependencies) == 0 &&
+				len(pkg.OptionalDependencies) == 0 && len(pkg.PeerDependencies) == 0 {
 				_, err := fmt.Fprint(out, "Dependencies:\n  (none)\n")
 				return err
 			}
@@ -101,6 +102,18 @@ func newListCmd(opts Options) *cobra.Command {
 					}
 				}
 				if err := writeDependencySection(out, "OptionalDependencies:", pkg.OptionalDependencies, optResolved); err != nil {
+					return err
+				}
+				wroteSection = true
+			}
+
+			if len(pkg.PeerDependencies) > 0 {
+				if wroteSection {
+					if _, err := fmt.Fprintln(out); err != nil {
+						return err
+					}
+				}
+				if err := writePeerDependencySection(out, "PeerDependencies:", pkg.PeerDependencies, pkg.PeerDependenciesMeta, resolved); err != nil {
 					return err
 				}
 			}
@@ -189,6 +202,37 @@ func writeDependencySection(out io.Writer, title string, deps, resolved map[stri
 			continue
 		}
 		if _, err := fmt.Fprintf(out, "  %s %s (not installed)\n", name, spec); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func writePeerDependencySection(
+	out io.Writer,
+	title string,
+	deps map[string]string,
+	meta map[string]project.PeerDepMeta,
+	resolved map[string]string,
+) error {
+	if _, err := fmt.Fprintln(out, title); err != nil {
+		return err
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(deps)) {
+		spec := deps[name]
+		optNote := ""
+		if meta[name].Optional {
+			optNote = " (optional)"
+		}
+		if ver, ok := resolved[name]; ok && ver != "" {
+			if _, err := fmt.Fprintf(out, "  %s %s -> %s%s\n", name, spec, ver, optNote); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := fmt.Fprintf(out, "  %s %s (not installed)%s\n", name, spec, optNote); err != nil {
 			return err
 		}
 	}

@@ -242,6 +242,8 @@ type mockVersionSpec struct {
 	Version              string
 	Dependencies         map[string]string
 	OptionalDependencies map[string]string
+	PeerDependencies     map[string]string
+	PeerDependenciesMeta map[string]registry.PeerDepMeta
 	OS                   []string
 	CPU                  []string
 	Libc                 []string
@@ -387,15 +389,17 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 		Integrity string `json:"integrity"`
 	}
 	type rawVersion struct {
-		Name                 string            `json:"name"`
-		Version              string            `json:"version"`
-		Dependencies         map[string]string `json:"dependencies,omitempty"`
-		OptionalDependencies map[string]string `json:"optionalDependencies,omitempty"`
-		OS                   []string          `json:"os,omitempty"`
-		CPU                  []string          `json:"cpu,omitempty"`
-		Libc                 []string          `json:"libc,omitempty"`
-		Bin                  any               `json:"bin,omitempty"`
-		Dist                 rawDist           `json:"dist"`
+		Name                 string                          `json:"name"`
+		Version              string                          `json:"version"`
+		Dependencies         map[string]string               `json:"dependencies,omitempty"`
+		OptionalDependencies map[string]string               `json:"optionalDependencies,omitempty"`
+		PeerDependencies     map[string]string               `json:"peerDependencies,omitempty"`
+		PeerDependenciesMeta map[string]registry.PeerDepMeta `json:"peerDependenciesMeta,omitempty"`
+		OS                   []string                        `json:"os,omitempty"`
+		CPU                  []string                        `json:"cpu,omitempty"`
+		Libc                 []string                        `json:"libc,omitempty"`
+		Bin                  any                             `json:"bin,omitempty"`
+		Dist                 rawDist                         `json:"dist"`
 	}
 	type rawMeta struct {
 		Name     string                `json:"name"`
@@ -417,6 +421,8 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 			Version:              v,
 			Dependencies:         spec.Dependencies,
 			OptionalDependencies: spec.OptionalDependencies,
+			PeerDependencies:     spec.PeerDependencies,
+			PeerDependenciesMeta: spec.PeerDependenciesMeta,
 			OS:                   spec.OS,
 			CPU:                  spec.CPU,
 			Libc:                 libc,
@@ -1641,8 +1647,8 @@ func TestRunXOptionalDependenciesAndLegacyMarker(t *testing.T) {
 				}
 
 				cacheDir := filepath.Join(env.cfg.XCacheDir(), "x-esbuild@"+ver)
-				if _, err := os.Stat(filepath.Join(cacheDir, ".n1x-ready.v2")); err != nil {
-					t.Errorf("expected .n1x-ready.v2 marker in %s: %v", cacheDir, err)
+				if _, err := os.Stat(filepath.Join(cacheDir, ".n1x-ready.v3")); err != nil {
+					t.Errorf("expected .n1x-ready.v3 marker in %s: %v", cacheDir, err)
 				}
 				nm := filepath.Join(cacheDir, "node_modules")
 				if _, err := os.Stat(filepath.Join(nm, filepath.FromSlash(tc.wantPkg), "platform.txt")); err != nil {
@@ -1661,7 +1667,7 @@ func TestRunXOptionalDependenciesAndLegacyMarker(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy .n1x-ready marker without .n1x-ready.v2 discards stale env and rebuilds with .n1x-ready.v2", func(t *testing.T) {
+	t.Run("legacy .n1x-ready.v2 marker without .n1x-ready.v3 discards stale env and rebuilds with .n1x-ready.v3", func(t *testing.T) {
 		pkgs := map[string]mockPkgEntry{
 			"legacy-tool": {
 				DistTags: map[string]string{"latest": "1.0.0"},
@@ -1687,7 +1693,7 @@ func TestRunXOptionalDependenciesAndLegacyMarker(t *testing.T) {
 						OS:      []string{"linux"},
 						CPU:     []string{"x64"},
 						Libc:    []string{"glibc"},
-						Files:   map[string]string{"marker.txt": "REBUILT-V2-NATIVE\n"},
+						Files:   map[string]string{"marker.txt": "REBUILT-V3-NATIVE\n"},
 					},
 				},
 			},
@@ -1712,28 +1718,28 @@ func TestRunXOptionalDependenciesAndLegacyMarker(t *testing.T) {
 			t.Fatalf("write .node-version: %v", err)
 		}
 
-		// Plant a legacy v1 n1x cache environment with .n1x-ready (without .n1x-ready.v2).
+		// Plant a legacy v2 n1x cache environment with .n1x-ready.v2 (without .n1x-ready.v3).
 		cacheDir := filepath.Join(env.cfg.XCacheDir(), "legacy-tool@1.0.0")
 		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 			t.Fatalf("mkdir legacy cacheDir: %v", err)
 		}
-		legacyMarker := filepath.Join(cacheDir, ".n1x-ready")
+		legacyMarker := filepath.Join(cacheDir, ".n1x-ready.v2")
 		if err := os.WriteFile(legacyMarker, []byte("1.0.0\n"), 0o644); err != nil {
-			t.Fatalf("write legacy .n1x-ready: %v", err)
+			t.Fatalf("write legacy .n1x-ready.v2: %v", err)
 		}
-		staleFile := filepath.Join(cacheDir, "stale-v1-artifact.txt")
+		staleFile := filepath.Join(cacheDir, "stale-v2-artifact.txt")
 		if err := os.WriteFile(staleFile, []byte("stale\n"), 0o644); err != nil {
 			t.Fatalf("write stale sentinel: %v", err)
 		}
 		writeExecutable(t, filepath.Join(cacheDir, "node_modules", ".bin", "legacy-tool"),
-			"#!/bin/sh\necho STALE-V1-ENV\n")
+			"#!/bin/sh\necho STALE-V2-ENV\n")
 
-		// RunX must discard the legacy env, rebuild with optionalDependencies, and write .n1x-ready.v2.
+		// RunX must discard the v2 env, rebuild with v3 resolution, and write .n1x-ready.v3.
 		if err := env.r.RunX(context.Background(), workDir, "legacy-tool@1.0.0", nil); err != nil {
 			t.Fatalf("RunX(legacy-tool@1.0.0): %v (stderr=%q)", err, env.stderr.String())
 		}
-		if got := env.stdout.String(); got != "REBUILT-V2-NATIVE\n" {
-			t.Fatalf("stdout = %q, want %q", got, "REBUILT-V2-NATIVE\n")
+		if got := env.stdout.String(); got != "REBUILT-V3-NATIVE\n" {
+			t.Fatalf("stdout = %q, want %q", got, "REBUILT-V3-NATIVE\n")
 		}
 		if got := env.reg.tarballHits.Load(); got != 2 {
 			t.Errorf("tarballHits = %d, want 2 (legacy-tool + @legacy-tool/linux-x64)", got)
@@ -1742,29 +1748,201 @@ func TestRunXOptionalDependenciesAndLegacyMarker(t *testing.T) {
 			t.Errorf("expected 0 downloads for @legacy-tool/darwin-arm64, got %d", got)
 		}
 		if _, err := os.Lstat(legacyMarker); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("expected legacy .n1x-ready to be removed after rebuild, lstat err=%v", err)
+			t.Errorf("expected legacy .n1x-ready.v2 to be removed after rebuild, lstat err=%v", err)
 		}
 		if _, err := os.Lstat(staleFile); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("expected stale-v1-artifact.txt to be removed after rebuild, lstat err=%v", err)
+			t.Errorf("expected stale-v2-artifact.txt to be removed after rebuild, lstat err=%v", err)
 		}
-		if _, err := os.Stat(filepath.Join(cacheDir, ".n1x-ready.v2")); err != nil {
-			t.Errorf("expected .n1x-ready.v2 marker to exist after rebuild: %v", err)
+		if _, err := os.Stat(filepath.Join(cacheDir, ".n1x-ready.v3")); err != nil {
+			t.Errorf("expected .n1x-ready.v3 marker to exist after rebuild: %v", err)
 		}
 		if _, err := os.Lstat(filepath.Join(cacheDir, "node_modules", "@legacy-tool", "darwin-arm64")); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("expected non-matching darwin-arm64 not to exist in rebuilt env, lstat err=%v", err)
 		}
 
-		// Subsequent RunX reuses the rebuilt .n1x-ready.v2 cache with zero new tarball downloads.
+		// Subsequent RunX reuses the rebuilt .n1x-ready.v3 cache with zero new tarball downloads.
 		env.stdout.Reset()
 		env.stderr.Reset()
 		if err := env.r.RunX(context.Background(), workDir, "legacy-tool@1.0.0", nil); err != nil {
 			t.Fatalf("second RunX(legacy-tool@1.0.0): %v (stderr=%q)", err, env.stderr.String())
 		}
-		if got := env.stdout.String(); got != "REBUILT-V2-NATIVE\n" {
-			t.Fatalf("second stdout = %q, want %q", got, "REBUILT-V2-NATIVE\n")
+		if got := env.stdout.String(); got != "REBUILT-V3-NATIVE\n" {
+			t.Fatalf("second stdout = %q, want %q", got, "REBUILT-V3-NATIVE\n")
 		}
 		if got := env.reg.tarballHits.Load(); got != 2 {
 			t.Errorf("tarballHits after second run = %d, want 2 (cache hit)", got)
+		}
+	})
+}
+
+func TestRunXPeerDependenciesAutoResolved(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test relies on POSIX sh")
+	}
+
+	t.Run("auto-resolves required peerDependencies into isolated node_modules and skips optional peers", func(t *testing.T) {
+		pkgs := map[string]mockPkgEntry{
+			"peer-cli": {
+				DistTags: map[string]string{"latest": "1.0.0"},
+				Versions: map[string]mockVersionSpec{
+					"1.0.0": {
+						Version: "1.0.0",
+						PeerDependencies: map[string]string{
+							"peer-core": "^2.0.0",
+							"opt-peer":  "^1.0.0",
+						},
+						PeerDependenciesMeta: map[string]registry.PeerDepMeta{
+							"opt-peer": {Optional: true},
+						},
+						Bin: map[string]string{"peer-cli": "bin/peer-cli.sh"},
+						Files: map[string]string{
+							"bin/peer-cli.sh": "#!/bin/sh\nBIN_DIR=$(dirname \"$0\")\ncat \"$BIN_DIR/../peer-core/peer.txt\"\n",
+						},
+					},
+				},
+			},
+			"peer-core": {
+				DistTags: map[string]string{"latest": "2.3.1"},
+				Versions: map[string]mockVersionSpec{
+					"2.3.1": {
+						Version: "2.3.1",
+						Dependencies: map[string]string{
+							"peer-sub": "^1.0.0",
+						},
+						Files: map[string]string{"peer.txt": "PEER-CORE-2.3.1\n"},
+					},
+				},
+			},
+			"peer-sub": {
+				DistTags: map[string]string{"latest": "1.1.0"},
+				Versions: map[string]mockVersionSpec{
+					"1.1.0": {
+						Version: "1.1.0",
+						Files:   map[string]string{"sub.txt": "PEER-SUB-1.1.0\n"},
+					},
+				},
+			},
+			"opt-peer": {
+				DistTags: map[string]string{"latest": "1.0.0"},
+				Versions: map[string]mockVersionSpec{
+					"1.0.0": {
+						Version: "1.0.0",
+						Files:   map[string]string{"opt.txt": "OPT-PEER\n"},
+					},
+				},
+			},
+		}
+
+		env := setupRunnerEnv(t, nil, nil, pkgs)
+		workDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(workDir, ".node-version"), []byte("20.18.0\n"), 0o644); err != nil {
+			t.Fatalf("write .node-version: %v", err)
+		}
+
+		if err := env.r.RunX(context.Background(), workDir, "peer-cli@1.0.0", nil); err != nil {
+			t.Fatalf("RunX(peer-cli@1.0.0): %v (stderr=%q)", err, env.stderr.String())
+		}
+
+		if got := env.stdout.String(); got != "PEER-CORE-2.3.1\n" {
+			t.Errorf("stdout = %q, want %q", got, "PEER-CORE-2.3.1\n")
+		}
+		if got := env.reg.tarballHits.Load(); got != 3 {
+			t.Errorf("tarballHits = %d, want 3 (peer-cli + peer-core + peer-sub)", got)
+		}
+		if got := env.reg.tarballDownloadCount("peer-core@2.3.1"); got != 1 {
+			t.Errorf("peer-core@2.3.1 downloads = %d, want 1", got)
+		}
+		if got := env.reg.tarballDownloadCount("peer-sub@1.1.0"); got != 1 {
+			t.Errorf("peer-sub@1.1.0 downloads = %d, want 1", got)
+		}
+		if got := env.reg.tarballDownloadCount("opt-peer@1.0.0"); got != 0 {
+			t.Errorf("expected 0 downloads for optional peer opt-peer, got %d", got)
+		}
+
+		cacheDir := filepath.Join(env.cfg.XCacheDir(), "peer-cli@1.0.0")
+		if _, err := os.Stat(filepath.Join(cacheDir, ".n1x-ready.v3")); err != nil {
+			t.Errorf("expected .n1x-ready.v3 marker: %v", err)
+		}
+		nm := filepath.Join(cacheDir, "node_modules")
+		if _, err := os.Stat(filepath.Join(nm, "peer-core", "peer.txt")); err != nil {
+			t.Errorf("expected peer-core linked in isolated node_modules: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(nm, "peer-sub", "sub.txt")); err != nil {
+			t.Errorf("expected transitive peer-sub linked in isolated node_modules: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(nm, "opt-peer")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected optional peer opt-peer NOT to be linked, lstat err=%v", err)
+		}
+
+		// Second RunX reuses cached v3 env without downloading again.
+		env.stdout.Reset()
+		env.stderr.Reset()
+		if err := env.r.RunX(context.Background(), workDir, "peer-cli@1.0.0", nil); err != nil {
+			t.Fatalf("second RunX(peer-cli@1.0.0): %v (stderr=%q)", err, env.stderr.String())
+		}
+		if got := env.stdout.String(); got != "PEER-CORE-2.3.1\n" {
+			t.Errorf("second stdout = %q, want %q", got, "PEER-CORE-2.3.1\n")
+		}
+		if got := env.reg.tarballHits.Load(); got != 3 {
+			t.Errorf("tarballHits after cache hit = %d, want 3", got)
+		}
+	})
+
+	t.Run("incompatible peer emits warning to ProgressWriter without failing RunX", func(t *testing.T) {
+		pkgs := map[string]mockPkgEntry{
+			"warn-cli": {
+				DistTags: map[string]string{"latest": "1.0.0"},
+				Versions: map[string]mockVersionSpec{
+					"1.0.0": {
+						Version: "1.0.0",
+						Dependencies: map[string]string{
+							"shared-peer": "1.0.0",
+							"plugin-a":    "1.0.0",
+						},
+						Bin: map[string]string{"warn-cli": "bin/warn-cli.sh"},
+						Files: map[string]string{
+							"bin/warn-cli.sh": "#!/bin/sh\necho WARN-CLI-OK\n",
+						},
+					},
+				},
+			},
+			"plugin-a": {
+				DistTags: map[string]string{"latest": "1.0.0"},
+				Versions: map[string]mockVersionSpec{
+					"1.0.0": {
+						Version: "1.0.0",
+						PeerDependencies: map[string]string{
+							"shared-peer": "^2.0.0",
+						},
+					},
+				},
+			},
+			"shared-peer": {
+				DistTags: map[string]string{"latest": "2.0.0"},
+				Versions: map[string]mockVersionSpec{
+					"1.0.0": {Version: "1.0.0"},
+					"2.0.0": {Version: "2.0.0"},
+				},
+			},
+		}
+
+		env := setupRunnerEnv(t, nil, nil, pkgs)
+		var progress bytes.Buffer
+		env.r.PkgMgr.ProgressWriter = &progress
+
+		workDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(workDir, ".node-version"), []byte("20.18.0\n"), 0o644); err != nil {
+			t.Fatalf("write .node-version: %v", err)
+		}
+
+		if err := env.r.RunX(context.Background(), workDir, "warn-cli@1.0.0", nil); err != nil {
+			t.Fatalf("RunX(warn-cli@1.0.0) should succeed despite peer warning: %v", err)
+		}
+		if got := env.stdout.String(); got != "WARN-CLI-OK\n" {
+			t.Errorf("stdout = %q, want %q", got, "WARN-CLI-OK\n")
+		}
+		if !strings.Contains(progress.String(), "unmet peer dependency") || !strings.Contains(progress.String(), "shared-peer") {
+			t.Errorf("expected unmet peer dependency warning on ProgressWriter, got:\n%s", progress.String())
 		}
 	})
 }

@@ -19,7 +19,7 @@ import (
 	"github.com/tako-dayo8/n1/internal/resolver"
 )
 
-const xReadyMarker = ".n1x-ready.v2"
+const xReadyMarker = ".n1x-ready.v3"
 
 // RunX executes a package binary. When no explicit version range is specified
 // and a matching binary exists in the current project's node_modules/.bin, that
@@ -160,12 +160,18 @@ func (r *Runner) ensureXEnv(
 		}
 	}
 
-	res, err := resolver.Resolve(ctx, fetcher, map[string]string{pkgName: resolvedVer}, pm.Concurrency)
+	res, err := resolver.ResolveGraph(ctx, fetcher, resolver.RootDeps{
+		Required: map[string]string{pkgName: resolvedVer},
+	}, pm.Concurrency)
 	if err != nil {
 		return "", err
 	}
 	if pm.ProgressWriter != nil {
 		for _, w := range res.Warnings {
+			if strings.HasPrefix(strings.ToLower(w), "warning:") {
+				_, _ = fmt.Fprintf(pm.ProgressWriter, "%s\n", w)
+				continue
+			}
 			_, _ = fmt.Fprintf(pm.ProgressWriter, "Warning: %s\n", w)
 		}
 	}

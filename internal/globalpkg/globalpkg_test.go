@@ -38,6 +38,8 @@ type mockVersionSpec struct {
 	Version              string
 	Dependencies         map[string]string
 	OptionalDependencies map[string]string
+	PeerDependencies     map[string]string
+	PeerDependenciesMeta map[string]registry.PeerDepMeta
 	OS                   []string
 	CPU                  []string
 	Libc                 []string
@@ -65,6 +67,7 @@ type mockNPMRegistry struct {
 	mu       sync.RWMutex
 	packages map[string]mockPkgEntry
 	tarballs map[string]builtTarball // "<name>@<version>" -> tarball
+	revs     map[string]int          // "<name>" -> revision for ETag invalidation
 
 	tarballDownloads map[string]int // "<name>@<version>" -> count (guarded by mu)
 	metaHits         atomic.Int64
@@ -79,31 +82,12 @@ func newMockNPMRegistry(t *testing.T, pkgs map[string]mockPkgEntry) *mockNPMRegi
 		t:                t,
 		packages:         make(map[string]mockPkgEntry, len(pkgs)),
 		tarballs:         make(map[string]builtTarball),
+		revs:             make(map[string]int, len(pkgs)),
 		tarballDownloads: make(map[string]int),
 	}
 
 	for name, entry := range pkgs {
-		r.packages[name] = entry
-		for ver, spec := range entry.Versions {
-			v := spec.Version
-			if v == "" {
-				v = ver
-			}
-			tgz := buildMockTarball(t, name, v, spec.Bin, spec.Files)
-			sum := sha512.Sum512(tgz)
-			integrity := "sha512-" + base64.StdEncoding.EncodeToString(sum[:])
-
-			served := tgz
-			if spec.TamperTarball {
-				served = append([]byte(nil), tgz...)
-				served[len(served)-1] ^= 0xff
-			}
-			r.tarballs[name+"@"+v] = builtTarball{
-				bytes:     served,
-				integrity: integrity,
-				status:    spec.TarballStatus,
-			}
-		}
+		r.setPackage(name, entry)
 	}
 
 	// Use NewUnstartedServer so r.server is initialized before any request handler runs.
@@ -111,6 +95,40 @@ func newMockNPMRegistry(t *testing.T, pkgs map[string]mockPkgEntry) *mockNPMRegi
 	r.server.Start()
 	t.Cleanup(r.server.Close)
 	return r
+}
+
+func (r *mockNPMRegistry) setPackage(name string, entry mockPkgEntry) {
+	r.t.Helper()
+
+	built := make(map[string]builtTarball, len(entry.Versions))
+	for ver, spec := range entry.Versions {
+		v := spec.Version
+		if v == "" {
+			v = ver
+		}
+		tgz := buildMockTarball(r.t, name, v, spec.Bin, spec.Files)
+		sum := sha512.Sum512(tgz)
+		integrity := "sha512-" + base64.StdEncoding.EncodeToString(sum[:])
+
+		served := tgz
+		if spec.TamperTarball {
+			served = append([]byte(nil), tgz...)
+			served[len(served)-1] ^= 0xff
+		}
+		built[name+"@"+v] = builtTarball{
+			bytes:     served,
+			integrity: integrity,
+			status:    spec.TarballStatus,
+		}
+	}
+
+	r.mu.Lock()
+	r.packages[name] = entry
+	r.revs[name]++
+	for k, tb := range built {
+		r.tarballs[k] = tb
+	}
+	r.mu.Unlock()
 }
 
 func (r *mockNPMRegistry) resetCounts() {
@@ -193,6 +211,7 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 
 	r.mu.RLock()
 	entry, ok := r.packages[pkgName]
+	rev := r.revs[pkgName]
 	r.mu.RUnlock()
 	if !ok {
 		http.NotFound(w, req)
@@ -204,15 +223,17 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 		Integrity string `json:"integrity"`
 	}
 	type rawVersion struct {
-		Name                 string            `json:"name"`
-		Version              string            `json:"version"`
-		Dependencies         map[string]string `json:"dependencies,omitempty"`
-		OptionalDependencies map[string]string `json:"optionalDependencies,omitempty"`
-		OS                   []string          `json:"os,omitempty"`
-		CPU                  []string          `json:"cpu,omitempty"`
-		Libc                 []string          `json:"libc,omitempty"`
-		Bin                  any               `json:"bin,omitempty"`
-		Dist                 rawDist           `json:"dist"`
+		Name                 string                          `json:"name"`
+		Version              string                          `json:"version"`
+		Dependencies         map[string]string               `json:"dependencies,omitempty"`
+		OptionalDependencies map[string]string               `json:"optionalDependencies,omitempty"`
+		PeerDependencies     map[string]string               `json:"peerDependencies,omitempty"`
+		PeerDependenciesMeta map[string]registry.PeerDepMeta `json:"peerDependenciesMeta,omitempty"`
+		OS                   []string                        `json:"os,omitempty"`
+		CPU                  []string                        `json:"cpu,omitempty"`
+		Libc                 []string                        `json:"libc,omitempty"`
+		Bin                  any                             `json:"bin,omitempty"`
+		Dist                 rawDist                         `json:"dist"`
 	}
 	type rawMeta struct {
 		Name     string                `json:"name"`
@@ -234,6 +255,8 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 			Version:              v,
 			Dependencies:         spec.Dependencies,
 			OptionalDependencies: spec.OptionalDependencies,
+			PeerDependencies:     spec.PeerDependencies,
+			PeerDependenciesMeta: spec.PeerDependenciesMeta,
 			OS:                   spec.OS,
 			CPU:                  spec.CPU,
 			Libc:                 libc,
@@ -281,7 +304,7 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	etag := fmt.Sprintf(`"mock-%s"`, config.EncodePackageName(pkgName))
+	etag := fmt.Sprintf(`"mock-%s-r%d"`, config.EncodePackageName(pkgName), rev)
 	if req.Header.Get("If-None-Match") == etag {
 		w.Header().Set("ETag", etag)
 		w.WriteHeader(http.StatusNotModified)
@@ -1134,11 +1157,21 @@ func TestAddReservedBinNamesRejected(t *testing.T) {
 		"n1",
 		"n1x",
 		"node",
+		"npm",
+		"npx",
 		"NODE",
+		"NPM",
+		"NPX",
 		"n1.exe",
 		"node.cmd",
 		"N1X.CMD",
 		"Node.EXE",
+		"npm.exe",
+		"npm.cmd",
+		"NPX.cmd",
+		"npx.exe",
+		"Npm.CMD",
+		"Npx.EXE",
 	}
 
 	pkgs := map[string]mockPkgEntry{
@@ -1149,6 +1182,32 @@ func TestAddReservedBinNamesRejected(t *testing.T) {
 					Version: "1.0.0",
 					Bin:     map[string]string{"good-cmd": "bin/good.js"},
 					Files:   map[string]string{"bin/good.js": "#!/usr/bin/env node\n"},
+				},
+			},
+		},
+		"npm": {
+			DistTags: map[string]string{"latest": "10.9.0"},
+			Versions: map[string]mockVersionSpec{
+				"10.9.0": {
+					Version: "10.9.0",
+					Bin: map[string]string{
+						"npm": "bin/npm-cli.js",
+						"npx": "bin/npx-cli.js",
+					},
+					Files: map[string]string{
+						"bin/npm-cli.js": "#!/usr/bin/env node\n",
+						"bin/npx-cli.js": "#!/usr/bin/env node\n",
+					},
+				},
+			},
+		},
+		"npx": {
+			DistTags: map[string]string{"latest": "10.2.2"},
+			Versions: map[string]mockVersionSpec{
+				"10.2.2": {
+					Version: "10.2.2",
+					Bin:     "bin/npx-cli.js",
+					Files:   map[string]string{"bin/npx-cli.js": "#!/usr/bin/env node\n"},
 				},
 			},
 		},
@@ -1178,10 +1237,16 @@ func TestAddReservedBinNamesRejected(t *testing.T) {
 		"n1":       "n1-binary-sentinel",
 		"n1x":      "n1x-shim-sentinel",
 		"node":     "node-shim-sentinel",
+		"npm":      "npm-shim-sentinel",
+		"npx":      "npx-shim-sentinel",
 		"n1.exe":   "n1-exe-sentinel",
 		"n1x.exe":  "n1x-exe-sentinel",
 		"node.exe": "node-exe-sentinel",
 		"node.cmd": "node-cmd-sentinel",
+		"npm.exe":  "npm-exe-sentinel",
+		"npm.cmd":  "npm-cmd-sentinel",
+		"npx.exe":  "npx-exe-sentinel",
+		"npx.cmd":  "npx-cmd-sentinel",
 	}
 	for name, content := range sentinels {
 		p := filepath.Join(cfg.BinDir(), name)
@@ -1206,13 +1271,26 @@ func TestAddReservedBinNamesRejected(t *testing.T) {
 		})
 	}
 
-	t.Run("multi-package batch containing reserved bin fails atomically", func(t *testing.T) {
-		_, err := mgr.Add(context.Background(), []string{"good-cli", "evil-pkg-0"})
-		if !errors.Is(err, globalpkg.ErrReservedBinName) {
-			t.Fatalf("expected ErrReservedBinName, got: %v", err)
+	t.Run("reject_npm_and_npx_packages_directly", func(t *testing.T) {
+		for _, pkgName := range []string{"npm", "npx"} {
+			_, err := mgr.Add(context.Background(), []string{pkgName})
+			if !errors.Is(err, globalpkg.ErrReservedBinName) {
+				t.Errorf("Add(%q) expected ErrReservedBinName, got: %v", pkgName, err)
+			}
+			assertPathMissing(t, isolatedPkgDir(cfg, pkgName))
 		}
-		assertPathMissing(t, isolatedPkgDir(cfg, "good-cli"))
-		assertPathMissing(t, exposedBinPath(cfg, "good-cmd"))
+	})
+
+	t.Run("multi-package batch containing reserved bin fails atomically", func(t *testing.T) {
+		for _, badPkg := range []string{"evil-pkg-0", "npm", "npx"} {
+			_, err := mgr.Add(context.Background(), []string{"good-cli", badPkg})
+			if !errors.Is(err, globalpkg.ErrReservedBinName) {
+				t.Fatalf("Add(good-cli, %s) expected ErrReservedBinName, got: %v", badPkg, err)
+			}
+			assertPathMissing(t, isolatedPkgDir(cfg, "good-cli"))
+			assertPathMissing(t, isolatedPkgDir(cfg, badPkg))
+			assertPathMissing(t, exposedBinPath(cfg, "good-cmd"))
+		}
 	})
 
 	// Verify all pre-existing shims remain completely untouched and manifest has no packages.
