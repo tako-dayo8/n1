@@ -620,7 +620,7 @@ func TestUpgradeRealBinaryIntegration(t *testing.T) {
 	// Verify shims are synced and n1x shim executes cleanly.
 	assertShimsInstalled(t, binDir, installedBin)
 	if runtime.GOOS == "windows" {
-		for _, shimName := range []string{"node", "n1x"} {
+		for _, shimName := range []string{"node", "n1x", "npm", "npx"} {
 			shimPath := filepath.Join(binDir, shimBinaryName(shimName))
 			if gotShimHex := fileSHA256Hex(t, shimPath); gotShimHex != bin020Hex {
 				t.Errorf("Windows shim %s SHA-256 = %s, want synced 0.2.0 digest %s", shimName, gotShimHex, bin020Hex)
@@ -1788,7 +1788,7 @@ integrity = %q
 	if installOut != "Installed 2 packages\n" {
 		t.Errorf("n1 install stdout = %q, want %q", installOut, "Installed 2 packages\n")
 	}
-	const wantNotice = "n1.lock was created by an older n1 (lockfile_version 1); regenerating it with optionalDependencies support"
+	const wantNotice = "n1.lock uses version 1 (current is 3); re-resolving dependencies..."
 	if gotCount := strings.Count(installErr, wantNotice); gotCount != 1 {
 		t.Errorf("expected v1 migration notice exactly once on stderr, got count=%d in stderr:\n%s", gotCount, installErr)
 	}
@@ -1871,6 +1871,15 @@ func TestAddRemovePreservesPackageJSONKeysAndOptionalDependencies(t *testing.T) 
 				},
 			},
 		},
+		"react": {
+			DistTags: map[string]string{"latest": "18.3.1"},
+			Versions: map[string]wave5MockPkgVersion{
+				"18.3.1": {
+					Version: "18.3.1",
+					Files:   map[string]string{"index.js": "module.exports = 'react';\n"},
+				},
+			},
+		},
 	})
 
 	n1Home := filepath.Join(t.TempDir(), "n1-home")
@@ -1925,22 +1934,33 @@ func TestAddRemovePreservesPackageJSONKeysAndOptionalDependencies(t *testing.T) 
 	}
 
 	// 1. `n1 add regular-pkg` preserves unknown keys and all optionalDependencies.
+	// Root non-optional peerDependency "react" is auto-resolved (6 packages total) without being added to dependencies.
 	addOut1, addErr1, err := executeCmd(cli.Options{WorkDir: projDir}, "add", "regular-pkg")
 	if err != nil {
 		t.Fatalf("n1 add regular-pkg failed: %v (stderr: %q)", err, addErr1)
 	}
-	if addOut1 != "Added regular-pkg@^1.0.0 (5 packages)\n" {
-		t.Errorf("n1 add regular-pkg stdout = %q, want %q", addOut1, "Added regular-pkg@^1.0.0 (5 packages)\n")
+	if addOut1 != "Added regular-pkg@^1.0.0 (6 packages)\n" {
+		t.Errorf("n1 add regular-pkg stdout = %q, want %q", addOut1, "Added regular-pkg@^1.0.0 (6 packages)\n")
 	}
 	assertPreservedUnknownKeys(t, "after add regular-pkg")
+	if _, statErr := os.Stat(filepath.Join(projDir, "node_modules", "react", "index.js")); statErr != nil {
+		t.Errorf("expected root peerDependency react to be auto-installed in node_modules: %v", statErr)
+	}
+	pkgAfterAdd1, err := project.ReadPackageJSON(projDir)
+	if err != nil {
+		t.Fatalf("read package.json after add regular-pkg: %v", err)
+	}
+	if _, inDeps := pkgAfterAdd1.Dependencies["react"]; inDeps {
+		t.Errorf("expected auto-resolved peerDependency react NOT to be written into package.json dependencies")
+	}
 
 	// 2. `n1 add opt-promote` moves opt-promote from optionalDependencies to dependencies.
 	addOut2, addErr2, err := executeCmd(cli.Options{WorkDir: projDir}, "add", "opt-promote")
 	if err != nil {
 		t.Fatalf("n1 add opt-promote failed: %v (stderr: %q)", err, addErr2)
 	}
-	if addOut2 != "Added opt-promote@^1.0.0 (5 packages)\n" {
-		t.Errorf("n1 add opt-promote stdout = %q, want %q", addOut2, "Added opt-promote@^1.0.0 (5 packages)\n")
+	if addOut2 != "Added opt-promote@^1.0.0 (6 packages)\n" {
+		t.Errorf("n1 add opt-promote stdout = %q, want %q", addOut2, "Added opt-promote@^1.0.0 (6 packages)\n")
 	}
 	assertPreservedUnknownKeys(t, "after add opt-promote")
 
@@ -1960,8 +1980,8 @@ func TestAddRemovePreservesPackageJSONKeysAndOptionalDependencies(t *testing.T) 
 	if err != nil {
 		t.Fatalf("n1 add -D opt-dev failed: %v (stderr: %q)", err, addErr3)
 	}
-	if addOut3 != "Added opt-dev@^1.0.0 (5 packages)\n" {
-		t.Errorf("n1 add -D opt-dev stdout = %q, want %q", addOut3, "Added opt-dev@^1.0.0 (5 packages)\n")
+	if addOut3 != "Added opt-dev@^1.0.0 (6 packages)\n" {
+		t.Errorf("n1 add -D opt-dev stdout = %q, want %q", addOut3, "Added opt-dev@^1.0.0 (6 packages)\n")
 	}
 	assertPreservedUnknownKeys(t, "after add -D opt-dev")
 
@@ -1981,8 +2001,8 @@ func TestAddRemovePreservesPackageJSONKeysAndOptionalDependencies(t *testing.T) 
 	if err != nil {
 		t.Fatalf("n1 remove opt-remove failed: %v (stderr: %q)", err, rmErr1)
 	}
-	if rmOut1 != "Removed opt-remove (4 packages remaining)\n" {
-		t.Errorf("n1 remove opt-remove stdout = %q, want %q", rmOut1, "Removed opt-remove (4 packages remaining)\n")
+	if rmOut1 != "Removed opt-remove (5 packages remaining)\n" {
+		t.Errorf("n1 remove opt-remove stdout = %q, want %q", rmOut1, "Removed opt-remove (5 packages remaining)\n")
 	}
 	assertPreservedUnknownKeys(t, "after remove opt-remove")
 
@@ -2008,8 +2028,8 @@ func TestAddRemovePreservesPackageJSONKeysAndOptionalDependencies(t *testing.T) 
 	if err != nil {
 		t.Fatalf("n1 rm opt-keep failed: %v (stderr: %q)", err, rmErr2)
 	}
-	if rmOut2 != "Removed opt-keep (3 packages remaining)\n" {
-		t.Errorf("n1 rm opt-keep stdout = %q, want %q", rmOut2, "Removed opt-keep (3 packages remaining)\n")
+	if rmOut2 != "Removed opt-keep (4 packages remaining)\n" {
+		t.Errorf("n1 rm opt-keep stdout = %q, want %q", rmOut2, "Removed opt-keep (4 packages remaining)\n")
 	}
 	assertPreservedUnknownKeys(t, "after rm opt-keep")
 

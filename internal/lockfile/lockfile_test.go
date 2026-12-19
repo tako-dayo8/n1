@@ -314,9 +314,9 @@ func TestMarshalErrorsAndEmpty(t *testing.T) {
 	}
 }
 
-func TestCurrentVersionIsV2(t *testing.T) {
-	if lockfile.CurrentVersion != 2 {
-		t.Fatalf("CurrentVersion = %d, want 2", lockfile.CurrentVersion)
+func TestCurrentVersionIsV3(t *testing.T) {
+	if lockfile.CurrentVersion != 3 {
+		t.Fatalf("CurrentVersion = %d, want 3", lockfile.CurrentVersion)
 	}
 	var nilVerErr *lockfile.VersionError
 	if got := nilVerErr.Error(); got != lockfile.ErrUnsupportedVersion.Error() {
@@ -344,10 +344,16 @@ func TestUnmarshalErrors(t *testing.T) {
 			wantGotVersion:  1,
 		},
 		{
-			name:            "future lockfile_version 3",
-			input:           "lockfile_version = 3\n[root]\nname = \"app\"\n",
+			name:            "legacy lockfile_version 2",
+			input:           "lockfile_version = 2\n\n[root]\nname = \"app\"\n\n[root.dependencies]\nesbuild = \"^0.28.0\"\n\n[root.resolved]\nesbuild = \"0.28.2\"\n",
 			wantUnsupported: true,
-			wantGotVersion:  3,
+			wantGotVersion:  2,
+		},
+		{
+			name:            "future lockfile_version 4",
+			input:           "lockfile_version = 4\n[root]\nname = \"app\"\n",
+			wantUnsupported: true,
+			wantGotVersion:  4,
 		},
 		{
 			name:            "negative lockfile_version",
@@ -357,7 +363,7 @@ func TestUnmarshalErrors(t *testing.T) {
 		},
 		{
 			name:            "malformed TOML",
-			input:           "lockfile_version = 2\n[[packages\nname = \"broken\"\n",
+			input:           "lockfile_version = 3\n[[packages\nname = \"broken\"\n",
 			wantUnsupported: false,
 		},
 	}
@@ -486,7 +492,7 @@ func TestReadWriteAtomicAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("v1 lockfile returns ErrUnsupportedVersion and VersionError{1,2}", func(t *testing.T) {
+	t.Run("v1 lockfile returns ErrUnsupportedVersion and VersionError{1,3}", func(t *testing.T) {
 		dir := t.TempDir()
 		content := "lockfile_version = 1\n[root]\nname = \"legacy-app\"\n"
 		if err := os.WriteFile(filepath.Join(dir, lockfile.LockfileName), []byte(content), 0o644); err != nil {
@@ -503,11 +509,36 @@ func TestReadWriteAtomicAndErrors(t *testing.T) {
 		if !errors.As(err, &verErr) {
 			t.Fatalf("Read error = %v, want wrapped *VersionError", err)
 		}
-		if verErr.Got != 1 || verErr.Want != 2 {
-			t.Errorf("VersionError = {Got: %d, Want: %d}, want {Got: 1, Want: 2}", verErr.Got, verErr.Want)
+		if verErr.Got != 1 || verErr.Want != 3 {
+			t.Errorf("VersionError = {Got: %d, Want: %d}, want {Got: 1, Want: 3}", verErr.Got, verErr.Want)
 		}
-		if !strings.Contains(verErr.Error(), "got 1, want 2") {
-			t.Errorf("VersionError.Error() = %q, want substring %q", verErr.Error(), "got 1, want 2")
+		if !strings.Contains(verErr.Error(), "got 1, want 3") {
+			t.Errorf("VersionError.Error() = %q, want substring %q", verErr.Error(), "got 1, want 3")
+		}
+	})
+
+	t.Run("v2 lockfile returns ErrUnsupportedVersion and VersionError{2,3}", func(t *testing.T) {
+		dir := t.TempDir()
+		content := "lockfile_version = 2\n[root]\nname = \"v2-app\"\n"
+		if err := os.WriteFile(filepath.Join(dir, lockfile.LockfileName), []byte(content), 0o644); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+		_, err := lockfile.Read(dir)
+		if err == nil {
+			t.Fatalf("Read expected error for v2 lockfile, got nil")
+		}
+		if !errors.Is(err, lockfile.ErrUnsupportedVersion) {
+			t.Errorf("Read error = %v, want wrapped ErrUnsupportedVersion", err)
+		}
+		var verErr *lockfile.VersionError
+		if !errors.As(err, &verErr) {
+			t.Fatalf("Read error = %v, want wrapped *VersionError", err)
+		}
+		if verErr.Got != 2 || verErr.Want != 3 {
+			t.Errorf("VersionError = {Got: %d, Want: %d}, want {Got: 2, Want: 3}", verErr.Got, verErr.Want)
+		}
+		if !strings.Contains(verErr.Error(), "got 2, want 3") {
+			t.Errorf("VersionError.Error() = %q, want substring %q", verErr.Error(), "got 2, want 3")
 		}
 	})
 
@@ -525,14 +556,14 @@ func TestReadWriteAtomicAndErrors(t *testing.T) {
 			t.Errorf("Read error = %v, want wrapped ErrUnsupportedVersion", err)
 		}
 		var verErr *lockfile.VersionError
-		if !errors.As(err, &verErr) || verErr.Got != 99 || verErr.Want != 2 {
-			t.Errorf("VersionError = %+v, want {Got: 99, Want: 2}", verErr)
+		if !errors.As(err, &verErr) || verErr.Got != 99 || verErr.Want != 3 {
+			t.Errorf("VersionError = %+v, want {Got: 99, Want: 3}", verErr)
 		}
 	})
 
 	t.Run("malformed TOML returns error", func(t *testing.T) {
 		dir := t.TempDir()
-		content := "lockfile_version = 2\n[root\nname = \"bad\"\n"
+		content := "lockfile_version = 3\n[root\nname = \"bad\"\n"
 		if err := os.WriteFile(filepath.Join(dir, lockfile.LockfileName), []byte(content), 0o644); err != nil {
 			t.Fatalf("WriteFile failed: %v", err)
 		}
@@ -769,10 +800,20 @@ func TestMatchesManifest(t *testing.T) {
 			want:     false,
 		},
 		{
-			name: "future lockfile version 3 rejected",
+			name: "legacy lockfile version 2 rejected",
 			lf: func() *lockfile.Lockfile {
 				lf := baseLockfile()
-				lf.LockfileVersion = 3
+				lf.LockfileVersion = 2
+				return lf
+			},
+			manifest: baseManifest,
+			want:     false,
+		},
+		{
+			name: "future lockfile version 4 rejected",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				lf.LockfileVersion = 4
 				return lf
 			},
 			manifest: baseManifest,
@@ -995,7 +1036,7 @@ func TestV2FieldsRoundTripOmissionAndDeterminism(t *testing.T) {
 		}
 		tomlStr := string(data)
 		for _, wantSubstr := range []string{
-			"lockfile_version = 2",
+			"lockfile_version = 3",
 			"[root.optional_dependencies]",
 			"fsevents = '^2.3.3'",
 			"optional = true",
@@ -1405,6 +1446,573 @@ func TestMatchesManifestOptionalDependencies(t *testing.T) {
 			lf: func() *lockfile.Lockfile {
 				lf := baseLockfile()
 				lf.Packages[1].OptionalDependencies["@esbuild/linux-x64"] = ""
+				return lf
+			},
+			manifest: baseManifest,
+			want:     false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.lf().MatchesManifest(tc.manifest())
+			if got != tc.want {
+				t.Errorf("MatchesManifest() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestV3PeerFieldsRoundTripNormalizationAndDeterminism(t *testing.T) {
+	t.Run("TOML round-trip and disk Write/Read with all v3 peer fields", func(t *testing.T) {
+		lf := &lockfile.Lockfile{
+			LockfileVersion: lockfile.CurrentVersion,
+			Root: lockfile.Root{
+				Name: "peer-app",
+				Dependencies: map[string]string{
+					"eslint-plugin-react": "^7.37.0",
+				},
+				PeerDependencies: map[string]string{
+					"react":        "^18.0.0",
+					"@types/react": "^18.0.0",
+				},
+				PeerDependenciesMeta: map[string]lockfile.PeerDepMeta{
+					"@types/react": {Optional: true},
+				},
+				Resolved: map[string]string{
+					"eslint":              "9.10.0",
+					"eslint-plugin-react": "7.37.0",
+					"react":               "18.3.1",
+				},
+			},
+			Packages: []lockfile.Package{
+				{
+					Name:      "eslint",
+					Version:   "9.10.0",
+					Resolved:  "https://registry.npmjs.org/eslint/-/eslint-9.10.0.tgz",
+					Integrity: "sha512-eslint",
+				},
+				{
+					Name:      "eslint-plugin-react",
+					Version:   "7.37.0",
+					Resolved:  "https://registry.npmjs.org/eslint-plugin-react/-/eslint-plugin-react-7.37.0.tgz",
+					Integrity: "sha512-epr",
+					PeerDependencies: map[string]string{
+						"eslint": "9.10.0",
+					},
+				},
+				{
+					Name:      "react",
+					Version:   "18.3.1",
+					Resolved:  "https://registry.npmjs.org/react/-/react-18.3.1.tgz",
+					Integrity: "sha512-react",
+				},
+			},
+		}
+
+		data, err := lockfile.Marshal(lf)
+		if err != nil {
+			t.Fatalf("Marshal failed: %v", err)
+		}
+		tomlStr := string(data)
+		for _, wantSubstr := range []string{
+			"lockfile_version = 3",
+			"[root.peer_dependencies]",
+			"react = '^18.0.0'",
+			"peer_dependencies_meta",
+			"optional = true",
+			"[packages.peer_dependencies]",
+			"eslint = '9.10.0'",
+		} {
+			altSubstr := strings.ReplaceAll(wantSubstr, "'", "\"")
+			if !strings.Contains(tomlStr, wantSubstr) && !strings.Contains(tomlStr, altSubstr) {
+				t.Errorf("marshaled TOML missing %q (or %q):\n%s", wantSubstr, altSubstr, tomlStr)
+			}
+		}
+
+		parsed, err := lockfile.Unmarshal(data)
+		if err != nil {
+			t.Fatalf("Unmarshal failed: %v", err)
+		}
+		if !reflect.DeepEqual(parsed, lf) {
+			t.Fatalf("round-trip mismatch:\ngot:  %#v\nwant: %#v", parsed, lf)
+		}
+
+		dir := t.TempDir()
+		if err := lockfile.Write(dir, lf); err != nil {
+			t.Fatalf("Write failed: %v", err)
+		}
+		fromDisk, err := lockfile.Read(dir)
+		if err != nil {
+			t.Fatalf("Read failed: %v", err)
+		}
+		if !reflect.DeepEqual(fromDisk, lf) {
+			t.Fatalf("Write/Read round-trip mismatch:\ngot:  %#v\nwant: %#v", fromDisk, lf)
+		}
+	})
+
+	t.Run("omits empty peer fields and false-only PeerDependenciesMeta in TOML", func(t *testing.T) {
+		lf := &lockfile.Lockfile{
+			LockfileVersion: lockfile.CurrentVersion,
+			Root: lockfile.Root{
+				Name:             "no-peers",
+				Dependencies:     map[string]string{"ms": "^2.1.3"},
+				PeerDependencies: map[string]string{},
+				PeerDependenciesMeta: map[string]lockfile.PeerDepMeta{
+					"react": {Optional: false},
+				},
+				Resolved: map[string]string{"ms": "2.1.3"},
+			},
+			Packages: []lockfile.Package{
+				{
+					Name:             "ms",
+					Version:          "2.1.3",
+					Resolved:         "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+					Integrity:        "sha512-ms",
+					PeerDependencies: map[string]string{},
+				},
+			},
+		}
+
+		data, err := lockfile.Marshal(lf)
+		if err != nil {
+			t.Fatalf("Marshal failed: %v", err)
+		}
+		tomlStr := string(data)
+		for _, forbidden := range []string{
+			"peer_dependencies",
+			"peer_dependencies_meta",
+		} {
+			if strings.Contains(tomlStr, forbidden) {
+				t.Errorf("marshaled TOML unexpectedly contains %q:\n%s", forbidden, tomlStr)
+			}
+		}
+
+		parsed, err := lockfile.Unmarshal(data)
+		if err != nil {
+			t.Fatalf("Unmarshal failed: %v", err)
+		}
+		if parsed.Root.PeerDependencies != nil || parsed.Root.PeerDependenciesMeta != nil {
+			t.Errorf("expected nil root peer fields after unmarshal, got peers=%v meta=%v",
+				parsed.Root.PeerDependencies, parsed.Root.PeerDependenciesMeta)
+		}
+		if parsed.Packages[0].PeerDependencies != nil {
+			t.Errorf("expected nil package PeerDependencies, got %v", parsed.Packages[0].PeerDependencies)
+		}
+	})
+
+	t.Run("Normalize normalizes PeerDependenciesMeta and Marshal is deterministic without mutating input", func(t *testing.T) {
+		lfRaw := &lockfile.Lockfile{
+			LockfileVersion: 0,
+			Root: lockfile.Root{
+				Name: "norm-peers",
+				PeerDependencies: map[string]string{
+					"z-peer": "^2.0.0",
+					"a-peer": "^1.0.0",
+				},
+				PeerDependenciesMeta: map[string]lockfile.PeerDepMeta{
+					"z-peer": {Optional: true},
+					"a-peer": {Optional: false},
+					"b-peer": {},
+				},
+				Resolved: map[string]string{
+					"a-peer": "1.0.0",
+					"plugin": "3.0.0",
+				},
+			},
+			Packages: []lockfile.Package{
+				{
+					Name:      "plugin",
+					Version:   "3.0.0",
+					Resolved:  "https://example.invalid/plugin-3.0.0.tgz",
+					Integrity: "sha512-plugin",
+					PeerDependencies: map[string]string{
+						"z-peer": "2.0.0",
+						"a-peer": "1.0.0",
+					},
+				},
+				{
+					Name:             "a-peer",
+					Version:          "1.0.0",
+					Resolved:         "https://example.invalid/a-peer-1.0.0.tgz",
+					Integrity:        "sha512-a",
+					PeerDependencies: map[string]string{},
+				},
+			},
+		}
+
+		lfCanonical := &lockfile.Lockfile{
+			LockfileVersion: lockfile.CurrentVersion,
+			Root: lockfile.Root{
+				Name: "norm-peers",
+				PeerDependencies: map[string]string{
+					"a-peer": "^1.0.0",
+					"z-peer": "^2.0.0",
+				},
+				PeerDependenciesMeta: map[string]lockfile.PeerDepMeta{
+					"z-peer": {Optional: true},
+				},
+				Resolved: map[string]string{
+					"a-peer": "1.0.0",
+					"plugin": "3.0.0",
+				},
+			},
+			Packages: []lockfile.Package{
+				{
+					Name:      "a-peer",
+					Version:   "1.0.0",
+					Resolved:  "https://example.invalid/a-peer-1.0.0.tgz",
+					Integrity: "sha512-a",
+				},
+				{
+					Name:      "plugin",
+					Version:   "3.0.0",
+					Resolved:  "https://example.invalid/plugin-3.0.0.tgz",
+					Integrity: "sha512-plugin",
+					PeerDependencies: map[string]string{
+						"a-peer": "1.0.0",
+						"z-peer": "2.0.0",
+					},
+				},
+			},
+		}
+
+		bRaw, err := lockfile.Marshal(lfRaw)
+		if err != nil {
+			t.Fatalf("Marshal(lfRaw) failed: %v", err)
+		}
+		bCanonical, err := lockfile.Marshal(lfCanonical)
+		if err != nil {
+			t.Fatalf("Marshal(lfCanonical) failed: %v", err)
+		}
+		if !bytes.Equal(bRaw, bCanonical) {
+			t.Fatalf("Marshal outputs differ:\n--- raw ---\n%s\n--- canonical ---\n%s", bRaw, bCanonical)
+		}
+
+		// Verify Marshal did NOT mutate lfRaw's PeerDependenciesMeta or empty Package.PeerDependencies.
+		if len(lfRaw.Root.PeerDependenciesMeta) != 3 {
+			t.Errorf("Marshal mutated input Root.PeerDependenciesMeta: %#v", lfRaw.Root.PeerDependenciesMeta)
+		}
+		if lfRaw.Packages[1].PeerDependencies == nil {
+			t.Errorf("Marshal mutated input Package.PeerDependencies from empty map to nil")
+		}
+
+		// Call Normalize in-place and inspect exact values.
+		lfRaw.Normalize()
+		wantMeta := map[string]lockfile.PeerDepMeta{"z-peer": {Optional: true}}
+		if !reflect.DeepEqual(lfRaw.Root.PeerDependenciesMeta, wantMeta) {
+			t.Errorf("Normalize Root.PeerDependenciesMeta = %#v, want %#v", lfRaw.Root.PeerDependenciesMeta, wantMeta)
+		}
+		if lfRaw.Packages[0].Name != "a-peer" || lfRaw.Packages[0].PeerDependencies != nil {
+			t.Errorf("Normalize Packages[0] = %+v, want a-peer with nil PeerDependencies", lfRaw.Packages[0])
+		}
+	})
+}
+
+func TestMatchesManifestPeerDependencies(t *testing.T) {
+	baseManifest := func() *project.PackageJSON {
+		return &project.PackageJSON{
+			Name: "peer-project",
+			Dependencies: map[string]string{
+				"eslint-plugin-react": "^7.37.0",
+			},
+			PeerDependencies: map[string]string{
+				"react":        "^18.0.0",
+				"@types/react": "^18.0.0",
+			},
+			PeerDependenciesMeta: map[string]project.PeerDepMeta{
+				"@types/react": {Optional: true},
+			},
+		}
+	}
+
+	// Includes:
+	// - direct dep eslint-plugin-react@7.37.0 with package peer eslint@9.10.0
+	// - auto-resolved transitive peer eslint@9.10.0 in Root.Resolved (NOT in package.json)
+	// - required root peer react@18.3.1 in Root.Resolved and Packages
+	// - optional root peer @types/react omitted from Root.Resolved
+	baseLockfile := func() *lockfile.Lockfile {
+		return &lockfile.Lockfile{
+			LockfileVersion: lockfile.CurrentVersion,
+			Root: lockfile.Root{
+				Name: "peer-project",
+				Dependencies: map[string]string{
+					"eslint-plugin-react": "^7.37.0",
+				},
+				PeerDependencies: map[string]string{
+					"react":        "^18.0.0",
+					"@types/react": "^18.0.0",
+				},
+				PeerDependenciesMeta: map[string]lockfile.PeerDepMeta{
+					"@types/react": {Optional: true},
+				},
+				Resolved: map[string]string{
+					"eslint":              "9.10.0",
+					"eslint-plugin-react": "7.37.0",
+					"react":               "18.3.1",
+				},
+			},
+			Packages: []lockfile.Package{
+				{
+					Name:     "eslint",
+					Version:  "9.10.0",
+					Resolved: "https://registry.npmjs.org/eslint/-/eslint-9.10.0.tgz",
+				},
+				{
+					Name:     "eslint-plugin-react",
+					Version:  "7.37.0",
+					Resolved: "https://registry.npmjs.org/eslint-plugin-react/-/eslint-plugin-react-7.37.0.tgz",
+					PeerDependencies: map[string]string{
+						"eslint": "9.10.0",
+					},
+				},
+				{
+					Name:     "react",
+					Version:  "18.3.1",
+					Resolved: "https://registry.npmjs.org/react/-/react-18.3.1.tgz",
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name     string
+		lf       func() *lockfile.Lockfile
+		manifest func() *project.PackageJSON
+		want     bool
+	}{
+		{
+			name:     "exact match with required root peer, omitted optional root peer, and auto-resolved transitive peer",
+			lf:       baseLockfile,
+			manifest: baseManifest,
+			want:     true,
+		},
+		{
+			name: "optional root peer resolved and present in Packages is valid",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				lf.Root.Resolved["@types/react"] = "18.3.5"
+				lf.Packages = append(lf.Packages, lockfile.Package{
+					Name:     "@types/react",
+					Version:  "18.3.5",
+					Resolved: "https://registry.npmjs.org/@types/react/-/react-18.3.5.tgz",
+				})
+				return lf
+			},
+			manifest: baseManifest,
+			want:     true,
+		},
+		{
+			name: "PeerDependenciesMeta optional:false in manifest matches normalized lockfile",
+			lf:   baseLockfile,
+			manifest: func() *project.PackageJSON {
+				m := baseManifest()
+				m.PeerDependenciesMeta["react"] = project.PeerDepMeta{Optional: false}
+				return m
+			},
+			want: true,
+		},
+		{
+			name: "PeerDependenciesMeta optional:false in lockfile matches manifest without it",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				lf.Root.PeerDependenciesMeta["react"] = lockfile.PeerDepMeta{Optional: false}
+				return lf
+			},
+			manifest: baseManifest,
+			want:     true,
+		},
+		{
+			name: "nil vs empty PeerDependencies and PeerDependenciesMeta treated equal",
+			lf: func() *lockfile.Lockfile {
+				return &lockfile.Lockfile{
+					LockfileVersion: lockfile.CurrentVersion,
+					Root: lockfile.Root{
+						PeerDependencies:     map[string]string{},
+						PeerDependenciesMeta: map[string]lockfile.PeerDepMeta{"unused": {Optional: false}},
+					},
+				}
+			},
+			manifest: func() *project.PackageJSON {
+				return &project.PackageJSON{
+					PeerDependenciesMeta: map[string]project.PeerDepMeta{"other": {Optional: false}},
+				}
+			},
+			want: true,
+		},
+		{
+			name: "self-peer reference on package is valid",
+			lf: func() *lockfile.Lockfile {
+				return &lockfile.Lockfile{
+					LockfileVersion: lockfile.CurrentVersion,
+					Root: lockfile.Root{
+						Dependencies: map[string]string{"self-pkg": "^1.0.0"},
+						Resolved:     map[string]string{"self-pkg": "1.0.0"},
+					},
+					Packages: []lockfile.Package{
+						{
+							Name:             "self-pkg",
+							Version:          "1.0.0",
+							Resolved:         "https://example.invalid/self-pkg-1.0.0.tgz",
+							PeerDependencies: map[string]string{"self-pkg": "1.0.0"},
+						},
+					},
+				}
+			},
+			manifest: func() *project.PackageJSON {
+				return &project.PackageJSON{
+					Dependencies: map[string]string{"self-pkg": "^1.0.0"},
+				}
+			},
+			want: true,
+		},
+		{
+			name: "added root peerDependency in manifest rejected",
+			lf:   baseLockfile,
+			manifest: func() *project.PackageJSON {
+				m := baseManifest()
+				m.PeerDependencies["react-dom"] = "^18.0.0"
+				return m
+			},
+			want: false,
+		},
+		{
+			name: "removed root peerDependency in manifest rejected",
+			lf:   baseLockfile,
+			manifest: func() *project.PackageJSON {
+				m := baseManifest()
+				delete(m.PeerDependencies, "react")
+				return m
+			},
+			want: false,
+		},
+		{
+			name: "changed root peerDependency range in manifest rejected",
+			lf:   baseLockfile,
+			manifest: func() *project.PackageJSON {
+				m := baseManifest()
+				m.PeerDependencies["react"] = "^19.0.0"
+				return m
+			},
+			want: false,
+		},
+		{
+			name: "changed root peerDependenciesMeta optional flag (optional -> required) rejected",
+			lf:   baseLockfile,
+			manifest: func() *project.PackageJSON {
+				m := baseManifest()
+				m.PeerDependenciesMeta["@types/react"] = project.PeerDepMeta{Optional: false}
+				return m
+			},
+			want: false,
+		},
+		{
+			name: "changed root peerDependenciesMeta optional flag (required -> optional) rejected",
+			lf:   baseLockfile,
+			manifest: func() *project.PackageJSON {
+				m := baseManifest()
+				m.PeerDependenciesMeta["react"] = project.PeerDepMeta{Optional: true}
+				return m
+			},
+			want: false,
+		},
+		{
+			name: "missing required root peer in Root.Resolved rejected",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				delete(lf.Root.Resolved, "react")
+				return lf
+			},
+			manifest: baseManifest,
+			want:     false,
+		},
+		{
+			name: "empty version for required root peer in Root.Resolved rejected",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				lf.Root.Resolved["react"] = ""
+				return lf
+			},
+			manifest: baseManifest,
+			want:     false,
+		},
+		{
+			name: "required root peer missing from Packages rejected",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				lf.Packages = lf.Packages[:2] // drop react
+				return lf
+			},
+			manifest: baseManifest,
+			want:     false,
+		},
+		{
+			name: "optional root peer present in Root.Resolved with empty version rejected",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				lf.Root.Resolved["@types/react"] = ""
+				return lf
+			},
+			manifest: baseManifest,
+			want:     false,
+		},
+		{
+			name: "optional root peer present in Root.Resolved but missing from Packages rejected",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				lf.Root.Resolved["@types/react"] = "18.3.5"
+				return lf
+			},
+			manifest: baseManifest,
+			want:     false,
+		},
+		{
+			name: "package PeerDependencies referencing missing package in Packages rejected",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				// Drop eslint from Packages while eslint-plugin-react.PeerDependencies still references it.
+				lf.Packages = lf.Packages[1:]
+				return lf
+			},
+			manifest: baseManifest,
+			want:     false,
+		},
+		{
+			name: "package PeerDependencies with empty version string rejected",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				lf.Packages[1].PeerDependencies["eslint"] = ""
+				return lf
+			},
+			manifest: baseManifest,
+			want:     false,
+		},
+		{
+			name: "Root.Resolved auto-resolved peer version mismatching package PeerDependencies rejected",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				// Root.Resolved points to eslint@8.57.0, while eslint-plugin-react references eslint@9.10.0.
+				lf.Root.Resolved["eslint"] = "8.57.0"
+				lf.Packages = append(lf.Packages, lockfile.Package{
+					Name:     "eslint",
+					Version:  "8.57.0",
+					Resolved: "https://registry.npmjs.org/eslint/-/eslint-8.57.0.tgz",
+				})
+				return lf
+			},
+			manifest: baseManifest,
+			want:     false,
+		},
+		{
+			name: "unreferenced stray entry in Root.Resolved rejected even when present in Packages",
+			lf: func() *lockfile.Lockfile {
+				lf := baseLockfile()
+				lf.Root.Resolved["unreferenced-peer"] = "1.0.0"
+				lf.Packages = append(lf.Packages, lockfile.Package{
+					Name:     "unreferenced-peer",
+					Version:  "1.0.0",
+					Resolved: "https://registry.npmjs.org/unreferenced-peer/-/unreferenced-peer-1.0.0.tgz",
+				})
 				return lf
 			},
 			manifest: baseManifest,

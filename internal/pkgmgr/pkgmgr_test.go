@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/tako-dayo8/n1/internal/audit"
 	"github.com/tako-dayo8/n1/internal/config"
 	"github.com/tako-dayo8/n1/internal/lockfile"
 	"github.com/tako-dayo8/n1/internal/pkgmgr"
@@ -34,6 +35,8 @@ type mockVersionSpec struct {
 	Version              string
 	Dependencies         map[string]string
 	OptionalDependencies map[string]string
+	PeerDependencies     map[string]string
+	PeerDependenciesMeta map[string]registry.PeerDepMeta
 	OS                   []string
 	CPU                  []string
 	Libc                 []string
@@ -42,6 +45,14 @@ type mockVersionSpec struct {
 	Files                map[string]string
 	TamperTarball        bool
 	TarballStatus        int
+}
+
+type mockAdvisory struct {
+	ID                 int    `json:"id"`
+	URL                string `json:"url"`
+	Title              string `json:"title"`
+	Severity           string `json:"severity"`
+	VulnerableVersions string `json:"vulnerable_versions"`
 }
 
 type mockPkgEntry struct {
@@ -61,6 +72,11 @@ type mockNPMRegistry struct {
 	mu       sync.RWMutex
 	packages map[string]mockPkgEntry
 	tarballs map[string]builtTarball // "<name>@<version>" -> tarball
+	etagGen  map[string]int
+
+	auditHandler  func(payload map[string][]string) (int, map[string][]mockAdvisory)
+	auditPayloads []map[string][]string
+	auditHits     atomic.Int64
 
 	tarballDownloads map[string]int // "<name>@<version>" -> download count (guarded by mu)
 	metaHits         atomic.Int64
@@ -75,31 +91,12 @@ func newMockNPMRegistry(t *testing.T, pkgs map[string]mockPkgEntry) *mockNPMRegi
 		t:                t,
 		packages:         make(map[string]mockPkgEntry, len(pkgs)),
 		tarballs:         make(map[string]builtTarball),
+		etagGen:          make(map[string]int, len(pkgs)),
 		tarballDownloads: make(map[string]int),
 	}
 
 	for name, entry := range pkgs {
-		r.packages[name] = entry
-		for ver, spec := range entry.Versions {
-			v := spec.Version
-			if v == "" {
-				v = ver
-			}
-			tgz := buildMockTarball(t, name, v, spec.Files)
-			sum := sha512.Sum512(tgz)
-			integrity := "sha512-" + base64.StdEncoding.EncodeToString(sum[:])
-
-			served := tgz
-			if spec.TamperTarball {
-				served = append([]byte(nil), tgz...)
-				served[len(served)-1] ^= 0xff
-			}
-			r.tarballs[name+"@"+v] = builtTarball{
-				bytes:     served,
-				integrity: integrity,
-				status:    spec.TarballStatus,
-			}
-		}
+		r.setPackageLocked(name, entry)
 	}
 
 	r.server = httptest.NewUnstartedServer(http.HandlerFunc(r.handleHTTP))
@@ -108,12 +105,63 @@ func newMockNPMRegistry(t *testing.T, pkgs map[string]mockPkgEntry) *mockNPMRegi
 	return r
 }
 
+func (r *mockNPMRegistry) setPackageLocked(name string, entry mockPkgEntry) {
+	r.packages[name] = entry
+	r.etagGen[name]++
+	for ver, spec := range entry.Versions {
+		v := spec.Version
+		if v == "" {
+			v = ver
+		}
+		key := name + "@" + v
+		if _, exists := r.tarballs[key]; exists {
+			continue
+		}
+		tgz := buildMockTarball(r.t, name, v, spec.Files)
+		sum := sha512.Sum512(tgz)
+		integrity := "sha512-" + base64.StdEncoding.EncodeToString(sum[:])
+
+		served := tgz
+		if spec.TamperTarball {
+			served = append([]byte(nil), tgz...)
+			served[len(served)-1] ^= 0xff
+		}
+		r.tarballs[key] = builtTarball{
+			bytes:     served,
+			integrity: integrity,
+			status:    spec.TarballStatus,
+		}
+	}
+}
+
+func (r *mockNPMRegistry) setPackage(name string, entry mockPkgEntry) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.setPackageLocked(name, entry)
+}
+
+func (r *mockNPMRegistry) setAuditHandler(fn func(payload map[string][]string) (int, map[string][]mockAdvisory)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.auditHandler = fn
+}
+
+func (r *mockNPMRegistry) getAuditPayloads() []map[string][]string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]map[string][]string, len(r.auditPayloads))
+	copy(out, r.auditPayloads)
+	return out
+}
+
 func (r *mockNPMRegistry) resetCounts() {
 	r.metaHits.Store(0)
 	r.versionMetaHits.Store(0)
 	r.tarballHits.Store(0)
+	r.auditHits.Store(0)
 	r.mu.Lock()
 	clear(r.tarballDownloads)
+	r.auditPayloads = nil
 	r.mu.Unlock()
 }
 
@@ -124,6 +172,47 @@ func (r *mockNPMRegistry) tarballDownloadCount(pkgKey string) int {
 }
 
 func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
+	if req.URL.Path == audit.BulkAdvisoryPath {
+		if req.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		r.auditHits.Add(1)
+		var payload map[string][]string
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			http.Error(w, fmt.Sprintf("decode bulk advisory payload: %v", err), http.StatusBadRequest)
+			return
+		}
+		r.mu.Lock()
+		r.auditPayloads = append(r.auditPayloads, payload)
+		handler := r.auditHandler
+		r.mu.Unlock()
+
+		status := http.StatusOK
+		var respBody map[string][]mockAdvisory
+		if handler != nil {
+			status, respBody = handler(payload)
+		}
+		if status == 0 {
+			status = http.StatusOK
+		}
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			return
+		}
+		if respBody == nil {
+			respBody = map[string][]mockAdvisory{}
+		}
+		raw, err := json.Marshal(respBody)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(raw)
+		return
+	}
+
 	if strings.HasPrefix(req.URL.Path, "/tarballs/") {
 		r.tarballHits.Add(1)
 		// Path format: /tarballs/<encodedName>/<version>.tgz
@@ -187,6 +276,7 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 
 	r.mu.RLock()
 	entry, ok := r.packages[pkgName]
+	etagVersion := r.etagGen[pkgName]
 	r.mu.RUnlock()
 	if !ok {
 		http.NotFound(w, req)
@@ -198,15 +288,17 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 		Integrity string `json:"integrity"`
 	}
 	type rawVersion struct {
-		Name                 string            `json:"name"`
-		Version              string            `json:"version"`
-		Dependencies         map[string]string `json:"dependencies,omitempty"`
-		OptionalDependencies map[string]string `json:"optionalDependencies,omitempty"`
-		OS                   []string          `json:"os,omitempty"`
-		CPU                  []string          `json:"cpu,omitempty"`
-		Libc                 []string          `json:"libc,omitempty"`
-		Bin                  any               `json:"bin,omitempty"`
-		Dist                 rawDist           `json:"dist"`
+		Name                 string                          `json:"name"`
+		Version              string                          `json:"version"`
+		Dependencies         map[string]string               `json:"dependencies,omitempty"`
+		OptionalDependencies map[string]string               `json:"optionalDependencies,omitempty"`
+		PeerDependencies     map[string]string               `json:"peerDependencies,omitempty"`
+		PeerDependenciesMeta map[string]registry.PeerDepMeta `json:"peerDependenciesMeta,omitempty"`
+		OS                   []string                        `json:"os,omitempty"`
+		CPU                  []string                        `json:"cpu,omitempty"`
+		Libc                 []string                        `json:"libc,omitempty"`
+		Bin                  any                             `json:"bin,omitempty"`
+		Dist                 rawDist                         `json:"dist"`
 	}
 	type rawMeta struct {
 		Name     string                `json:"name"`
@@ -228,6 +320,8 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 			Version:              v,
 			Dependencies:         spec.Dependencies,
 			OptionalDependencies: spec.OptionalDependencies,
+			PeerDependencies:     spec.PeerDependencies,
+			PeerDependenciesMeta: spec.PeerDependenciesMeta,
 			OS:                   spec.OS,
 			CPU:                  spec.CPU,
 			Libc:                 libc,
@@ -275,7 +369,7 @@ func (r *mockNPMRegistry) handleHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	etag := fmt.Sprintf(`"mock-%s"`, config.EncodePackageName(pkgName))
+	etag := fmt.Sprintf(`"mock-%s-v%d"`, config.EncodePackageName(pkgName), etagVersion)
 	if req.Header.Get("If-None-Match") == etag {
 		w.Header().Set("ETag", etag)
 		w.WriteHeader(http.StatusNotModified)
@@ -1762,7 +1856,7 @@ resolved = "` + reg.server.URL + `/tarballs/esbuild/0.28.2.tgz"
 		t.Fatalf("write v1 n1.lock: %v", err)
 	}
 
-	const migrationNotice = "n1.lock was created by an older n1 (lockfile_version 1); regenerating it with optionalDependencies support"
+	const migrationNotice = "n1.lock uses version 1 (current is 3); re-resolving dependencies..."
 
 	// 1. --frozen-lockfile MUST fail wrapping ErrFrozenLockfile with regeneration guidance and leave v1 n1.lock untouched.
 	_, err := mgr.Install(context.Background(), projDir, true)
@@ -1865,6 +1959,12 @@ func TestManagerOptionalDependenciesInPackageJSONAndUnknownKeysPreserved(t *test
 				},
 			},
 		},
+		"react": {
+			DistTags: map[string]string{"latest": "18.3.1"},
+			Versions: map[string]mockVersionSpec{
+				"18.3.1": {Version: "18.3.1"},
+			},
+		},
 	})
 
 	cfg := isolateEnv(t, reg.server.URL)
@@ -1917,14 +2017,14 @@ func TestManagerOptionalDependenciesInPackageJSONAndUnknownKeysPreserved(t *test
 		}
 	}
 
-	// 1. Install handles root optionalDependencies: installs opt-any, skips opt-darwin on linux.
+	// 1. Install handles root optionalDependencies + root peerDependencies: installs opt-any & react, skips opt-darwin on linux.
 	reg.resetCounts()
 	instRes, err := mgr.Install(context.Background(), projDir, false)
 	if err != nil {
 		t.Fatalf("Install failed: %v", err)
 	}
-	if instRes.TotalPackages != 1 {
-		t.Errorf("Install TotalPackages = %d, want 1 (opt-any only)", instRes.TotalPackages)
+	if instRes.TotalPackages != 2 {
+		t.Errorf("Install TotalPackages = %d, want 2 (opt-any + root peer react)", instRes.TotalPackages)
 	}
 	if got := reg.tarballDownloadCount("opt-darwin@3.0.0"); got != 0 {
 		t.Errorf("expected 0 downloads for incompatible root optional opt-darwin, got %d", got)
@@ -1932,6 +2032,9 @@ func TestManagerOptionalDependenciesInPackageJSONAndUnknownKeysPreserved(t *test
 	nm := filepath.Join(projDir, "node_modules")
 	if got := readInstalledPkgVersion(t, filepath.Join(nm, "opt-any")); got != "2.0.0" {
 		t.Errorf("installed opt-any = %q, want 2.0.0", got)
+	}
+	if got := readInstalledPkgVersion(t, filepath.Join(nm, "react")); got != "18.3.1" {
+		t.Errorf("installed root peer react = %q, want 18.3.1", got)
 	}
 	assertPathMissing(t, filepath.Join(nm, "opt-darwin"))
 
@@ -1977,8 +2080,8 @@ func TestManagerOptionalDependenciesInPackageJSONAndUnknownKeysPreserved(t *test
 	if err != nil {
 		t.Fatalf("Remove(opt-darwin) failed: %v", err)
 	}
-	if rmRes.TotalPackages != 2 {
-		t.Errorf("Remove(opt-darwin) TotalPackages = %d, want 2 (core-lib, opt-any)", rmRes.TotalPackages)
+	if rmRes.TotalPackages != 3 {
+		t.Errorf("Remove(opt-darwin) TotalPackages = %d, want 3 (core-lib, opt-any, react)", rmRes.TotalPackages)
 	}
 	assertUnknownKeysIntact(t, "after Remove(opt-darwin)")
 

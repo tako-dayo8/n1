@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   e2e-linux:
-    name: E2E Linux (tsx, global, musl, vite, biome)
+    name: E2E Linux (tsx, global, musl, vite, biome, phase3)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
@@ -50,7 +50,29 @@ jobs:
           echo "n1 binary: $(command -v n1)"
           echo "n1x shim: $(command -v n1x)"
           echo "node shim: $(command -v node)"
+          echo "npm shim: $(command -v npm)"
+          echo "npx shim: $(command -v npx)"
           node --version
+
+          npm_path="$(command -v npm)"
+          npx_path="$(command -v npx)"
+          if [ "${npm_path}" != "${N1_HOME}/bin/npm" ]; then
+            echo "::error::Expected npm shim at '${N1_HOME}/bin/npm', got '${npm_path}'" >&2
+            exit 1
+          fi
+          if [ "${npx_path}" != "${N1_HOME}/bin/npx" ]; then
+            echo "::error::Expected npx shim at '${N1_HOME}/bin/npx', got '${npx_path}'" >&2
+            exit 1
+          fi
+
+          npm_ver="$(npm -v)"
+          npx_ver="$(npx --version)"
+          echo "npm -v -> ${npm_ver}"
+          echo "npx --version -> ${npx_ver}"
+          if [ -z "${npm_ver}" ] || [ -z "${npx_ver}" ]; then
+            echo "::error::Expected non-empty versions from npm/npx shims" >&2
+            exit 1
+          fi
 
       - name: "E2E: Project tsx and @esbuild platform filtering"
         shell: bash
@@ -93,8 +115,8 @@ jobs:
             exit 1
           fi
 
-          if ! grep -q '^lockfile_version = 2$' n1.lock; then
-            echo "::error::Expected n1.lock to declare lockfile_version = 2" >&2
+          if ! grep -q '^lockfile_version = 3$' n1.lock; then
+            echo "::error::Expected n1.lock to declare lockfile_version = 3" >&2
             exit 1
           fi
 
@@ -201,6 +223,147 @@ jobs:
             exit 1
           fi
 
+      - name: "E2E: Phase 3 (peerDependencies, update, outdated, audit, cache, doctor)"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          peer_dir="${RUNNER_TEMP}/peer-proj"
+          mkdir -p "${peer_dir}"
+          cd "${peer_dir}"
+
+          n1 init
+          n1 add react-dom
+
+          if ! grep -q '^lockfile_version = 3$' n1.lock; then
+            echo "::error::Expected n1.lock to declare lockfile_version = 3" >&2
+            exit 1
+          fi
+          if ! grep -q '^\[packages\.peer_dependencies\]$' n1.lock; then
+            echo "::error::Expected n1.lock to record resolved peer_dependencies" >&2
+            exit 1
+          fi
+          if [ ! -f "node_modules/react/package.json" ]; then
+            echo "::error::Expected required peer dependency 'react' to be auto-installed in node_modules" >&2
+            exit 1
+          fi
+
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            if (!pkg.dependencies || !pkg.dependencies["react-dom"]) {
+              console.error("Expected react-dom in package.json dependencies");
+              process.exit(1);
+            }
+            if (pkg.dependencies["react"]) {
+              console.error("Auto-resolved peer dependency react must not be written to package.json");
+              process.exit(1);
+            }
+            const react = require("react");
+            const reactDom = require("react-dom");
+            if (!react.version || !reactDom.version) {
+              console.error("Expected react and react-dom to load with versions");
+              process.exit(1);
+            }
+            console.log("peer ok: react@" + react.version + " + react-dom@" + reactDom.version);
+          '
+
+          n1 update
+
+          n1 outdated
+          outdated_json="$(n1 outdated --json)"
+          printf '%s' "${outdated_json}" | node -e '
+            const fs = require("fs");
+            const data = JSON.parse(fs.readFileSync(0, "utf8"));
+            if (!Array.isArray(data)) {
+              console.error("Expected n1 outdated --json to return a JSON array");
+              process.exit(1);
+            }
+          '
+
+          audit_dir="${RUNNER_TEMP}/audit-proj"
+          mkdir -p "${audit_dir}"
+          cd "${audit_dir}"
+
+          n1 init
+          n1 add picocolors
+
+          set +e
+          audit_json="$(n1 audit --json)"
+          audit_rc=$?
+          set -e
+          if [ "${audit_rc}" -ne 0 ] && [ "${audit_rc}" -ne 1 ]; then
+            echo "::error::Expected n1 audit --json exit code 0 or 1, got ${audit_rc}" >&2
+            exit 1
+          fi
+          printf '%s' "${audit_json}" | AUDIT_RC="${audit_rc}" node -e '
+            const fs = require("fs");
+            const rc = Number(process.env.AUDIT_RC);
+            const data = JSON.parse(fs.readFileSync(0, "utf8"));
+            if (typeof data.packages_scanned !== "number" || data.packages_scanned < 1) {
+              console.error("Expected packages_scanned >= 1, got:", data.packages_scanned);
+              process.exit(1);
+            }
+            if (!data.summary || !Array.isArray(data.findings)) {
+              console.error("Expected summary object and findings array, got:", JSON.stringify(data));
+              process.exit(1);
+            }
+            const failing = new Set(["low", "moderate", "high", "critical"]);
+            const hasAtOrAboveLow = data.findings.some((f) => failing.has(String(f.severity || "").toLowerCase()));
+            const expectedRc = hasAtOrAboveLow ? 1 : 0;
+            if (rc !== expectedRc) {
+              console.error(`n1 audit --json exit code mismatch: got ${rc}, expected ${expectedRc} (findings=${data.findings.length})`);
+              process.exit(1);
+            }
+            console.log(`audit ok: scanned=${data.packages_scanned}, findings=${data.findings.length}, rc=${rc}`);
+          '
+
+          set +e
+          n1 audit
+          audit_text_rc=$?
+          set -e
+          if [ "${audit_text_rc}" -ne "${audit_rc}" ]; then
+            echo "::error::Expected 'n1 audit' exit code ${audit_rc}, got ${audit_text_rc}" >&2
+            exit 1
+          fi
+
+          cd "${peer_dir}"
+
+          cache_dir="$(n1 cache dir)"
+          echo "n1 cache dir -> ${cache_dir}"
+          if [ "${cache_dir}" != "${N1_HOME}/cache" ]; then
+            echo "::error::Expected n1 cache dir '${N1_HOME}/cache', got '${cache_dir}'" >&2
+            exit 1
+          fi
+
+          n1 cache status
+          cache_status_json="$(n1 cache status --json)"
+          printf '%s' "${cache_status_json}" | node -e '
+            const fs = require("fs");
+            const data = JSON.parse(fs.readFileSync(0, "utf8"));
+            if (typeof data.total_bytes !== "number" || data.total_bytes <= 0) {
+              console.error("Expected positive total_bytes in n1 cache status --json");
+              process.exit(1);
+            }
+          '
+
+          n1 cache clean --dry-run
+          if [ ! -d "${N1_HOME}/cache/store" ] || [ ! -d "${N1_HOME}/toolchains" ]; then
+            echo "::error::Expected cache clean --dry-run to preserve store and toolchains" >&2
+            exit 1
+          fi
+
+          n1 doctor
+          doctor_json="$(n1 doctor --json)"
+          printf '%s' "${doctor_json}" | node -e '
+            const fs = require("fs");
+            const data = JSON.parse(fs.readFileSync(0, "utf8"));
+            if (data.fail !== 0) {
+              console.error("Expected n1 doctor fail count to be 0, got:", data.fail);
+              process.exit(1);
+            }
+          '
+
   e2e-cross-platform:
     name: E2E Cross-Platform (${{ matrix.os }})
     needs: [e2e-linux]
@@ -247,7 +410,29 @@ jobs:
 
           echo "n1 binary: $(command -v n1)"
           echo "node shim: $(command -v node)"
+          echo "npm shim: $(command -v npm)"
+          echo "npx shim: $(command -v npx)"
           node --version
+
+          npm_path="$(command -v npm)"
+          npx_path="$(command -v npx)"
+          if [ "${npm_path}" != "${N1_HOME}/bin/npm" ]; then
+            echo "::error::Expected npm shim at '${N1_HOME}/bin/npm', got '${npm_path}'" >&2
+            exit 1
+          fi
+          if [ "${npx_path}" != "${N1_HOME}/bin/npx" ]; then
+            echo "::error::Expected npx shim at '${N1_HOME}/bin/npx', got '${npx_path}'" >&2
+            exit 1
+          fi
+
+          npm_ver="$(npm -v)"
+          npx_ver="$(npx --version)"
+          echo "npm -v -> ${npm_ver}"
+          echo "npx --version -> ${npx_ver}"
+          if [ -z "${npm_ver}" ] || [ -z "${npx_ver}" ]; then
+            echo "::error::Expected non-empty versions from npm/npx shims" >&2
+            exit 1
+          fi
 
           cross_proj="${RUNNER_TEMP}/cross-proj"
           if [ ! -f "${cross_proj}/package.json" ] || [ ! -f "${cross_proj}/n1.lock" ]; then
@@ -292,6 +477,56 @@ jobs:
           fi
           if [ -e "node_modules/@esbuild/linux-x64" ]; then
             echo "::error::Unexpected linux-x64 binary found in node_modules/@esbuild" >&2
+            exit 1
+          fi
+
+          if ! grep -q '^lockfile_version = 3$' n1.lock; then
+            echo "::error::Expected n1.lock to declare lockfile_version = 3" >&2
+            exit 1
+          fi
+
+          n1 outdated
+          n1 cache status
+          n1 cache clean --dry-run
+          n1 doctor
+
+          audit_dir="${RUNNER_TEMP}/audit-proj"
+          mkdir -p "${audit_dir}"
+          cd "${audit_dir}"
+          n1 init
+          n1 add picocolors
+
+          set +e
+          audit_json="$(n1 audit --json)"
+          audit_rc=$?
+          set -e
+          if [ "${audit_rc}" -ne 0 ] && [ "${audit_rc}" -ne 1 ]; then
+            echo "::error::Expected n1 audit --json exit code 0 or 1, got ${audit_rc}" >&2
+            exit 1
+          fi
+          printf '%s' "${audit_json}" | AUDIT_RC="${audit_rc}" node -e '
+            const fs = require("fs");
+            const rc = Number(process.env.AUDIT_RC);
+            const data = JSON.parse(fs.readFileSync(0, "utf8"));
+            if (typeof data.packages_scanned !== "number" || data.packages_scanned < 1 || !data.summary || !Array.isArray(data.findings)) {
+              console.error("Invalid n1 audit --json output:", JSON.stringify(data));
+              process.exit(1);
+            }
+            const failing = new Set(["low", "moderate", "high", "critical"]);
+            const expectedRc = data.findings.some((f) => failing.has(String(f.severity || "").toLowerCase())) ? 1 : 0;
+            if (rc !== expectedRc) {
+              console.error(`n1 audit --json exit code mismatch: got ${rc}, expected ${expectedRc} (findings=${data.findings.length})`);
+              process.exit(1);
+            }
+            console.log(`audit ok: scanned=${data.packages_scanned}, findings=${data.findings.length}, rc=${rc}`);
+          '
+
+          set +e
+          n1 audit
+          audit_text_rc=$?
+          set -e
+          if [ "${audit_text_rc}" -ne "${audit_rc}" ]; then
+            echo "::error::Expected 'n1 audit' exit code ${audit_rc}, got ${audit_text_rc}" >&2
             exit 1
           fi
 
@@ -368,6 +603,30 @@ jobs:
             throw "node --version failed with exit code $LASTEXITCODE"
           }
 
+          $npmSource = [System.IO.Path]::GetFullPath((Get-Command npm).Source)
+          $expectedNpmSource = [System.IO.Path]::GetFullPath((Join-Path $binDir "npm.exe"))
+          Write-Host "npm shim: $npmSource"
+          if ($npmSource -ne $expectedNpmSource) {
+            throw "Expected npm shim at '$expectedNpmSource', got '$npmSource'"
+          }
+          $npmVer = (& npm -v | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($npmVer)) {
+            throw "npm -v failed (exit=$LASTEXITCODE, out='$npmVer')"
+          }
+          Write-Host "npm -v -> $npmVer"
+
+          $npxSource = [System.IO.Path]::GetFullPath((Get-Command npx).Source)
+          $expectedNpxSource = [System.IO.Path]::GetFullPath((Join-Path $binDir "npx.exe"))
+          Write-Host "npx shim: $npxSource"
+          if ($npxSource -ne $expectedNpxSource) {
+            throw "Expected npx shim at '$expectedNpxSource', got '$npxSource'"
+          }
+          $npxVer = (& npx --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($npxVer)) {
+            throw "npx --version failed (exit=$LASTEXITCODE, out='$npxVer')"
+          }
+          Write-Host "npx --version -> $npxVer"
+
           $crossProj = Join-Path $env:RUNNER_TEMP "cross-proj"
           if (-not (Test-Path (Join-Path $crossProj "package.json"))) {
             throw "Expected package.json in $crossProj"
@@ -417,6 +676,80 @@ jobs:
             }
             if (Test-Path (Join-Path $esbuildDir "linux-x64")) {
               throw "Unexpected linux-x64 binary found in node_modules\@esbuild"
+            }
+
+            if (-not (Select-String -Path (Join-Path $crossProj "n1.lock") -Pattern '^lockfile_version = 3$' -Quiet)) {
+              throw "Expected n1.lock to declare lockfile_version = 3"
+            }
+
+            & n1 outdated
+            if ($LASTEXITCODE -ne 0) {
+              throw "n1 outdated failed with exit code $LASTEXITCODE"
+            }
+
+            & n1 cache status
+            if ($LASTEXITCODE -ne 0) {
+              throw "n1 cache status failed with exit code $LASTEXITCODE"
+            }
+
+            & n1 cache clean --dry-run
+            if ($LASTEXITCODE -ne 0) {
+              throw "n1 cache clean --dry-run failed with exit code $LASTEXITCODE"
+            }
+
+            & n1 doctor
+            if ($LASTEXITCODE -ne 0) {
+              throw "n1 doctor failed with exit code $LASTEXITCODE"
+            }
+          } finally {
+            Pop-Location
+          }
+
+          $auditDir = Join-Path $env:RUNNER_TEMP "audit-proj"
+          New-Item -ItemType Directory -Force -Path $auditDir | Out-Null
+
+          Push-Location $auditDir
+          try {
+            & n1 init
+            if ($LASTEXITCODE -ne 0) {
+              throw "n1 init (audit-proj) failed with exit code $LASTEXITCODE"
+            }
+
+            & n1 add picocolors
+            if ($LASTEXITCODE -ne 0) {
+              throw "n1 add picocolors failed with exit code $LASTEXITCODE"
+            }
+
+            $auditJson = (& n1 audit --json | Out-String)
+            $auditRc = $LASTEXITCODE
+            if ($auditRc -ne 0 -and $auditRc -ne 1) {
+              throw "Expected n1 audit --json exit code 0 or 1, got $auditRc"
+            }
+            $auditData = $auditJson | ConvertFrom-Json
+            if ($null -eq $auditData.packages_scanned -or [int]$auditData.packages_scanned -lt 1) {
+              throw "Expected packages_scanned >= 1 in n1 audit --json, got '$($auditData.packages_scanned)'"
+            }
+            if ($null -eq $auditData.summary -or -not ($auditData.PSObject.Properties['findings']) -or -not ($auditData.findings -is [System.Array])) {
+              throw "Invalid n1 audit --json structure: $auditJson"
+            }
+            $failingSeverities = @("low", "moderate", "high", "critical")
+            $hasFailing = $false
+            foreach ($f in @($auditData.findings)) {
+              if ($failingSeverities -contains ([string]$f.severity).ToLowerInvariant()) {
+                $hasFailing = $true
+                break
+              }
+            }
+            $expectedRc = if ($hasFailing) { 1 } else { 0 }
+            if ($auditRc -ne $expectedRc) {
+              throw "n1 audit --json exit code mismatch: got $auditRc, expected $expectedRc (findings=$($auditData.findings.Count))"
+            }
+            Write-Host "audit ok: scanned=$($auditData.packages_scanned), findings=$($auditData.findings.Count), rc=$auditRc"
+
+            & n1 audit
+            $auditTextRc = $LASTEXITCODE
+            if ($auditTextRc -ne $auditRc) {
+              throw "Expected 'n1 audit' exit code $auditRc, got $auditTextRc"
             }
           } finally {
             Pop-Location

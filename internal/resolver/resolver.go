@@ -36,21 +36,71 @@ type VersionMetaFetcher interface {
 	FetchVersionMeta(ctx context.Context, pkgName, version string) (*registry.VersionMeta, error)
 }
 
-// RootDeps separates required and optional root dependency specifications.
+// RootDeps separates required, optional, and peer root dependency specifications.
 // When a package name appears in both Required and Optional, Optional takes
 // precedence (matching npm semantics).
 type RootDeps struct {
 	Required map[string]string
 	Optional map[string]string
+	Peer     map[string]string
+	PeerMeta map[string]registry.PeerDepMeta
+}
+
+// PeerWarning describes an unmet or incompatible peer dependency detected
+// during resolution.
+type PeerWarning struct {
+	Requester        string // "root" or "<name>@<version>"
+	PeerName         string
+	ExpectedRange    string
+	InstalledVersion string // empty if omitted (e.g. unresolvable)
+}
+
+// String formats the peer warning as a human-readable warning line.
+func (w PeerWarning) String() string {
+	expected := specLabel(w.PeerName, strings.TrimSpace(w.ExpectedRange))
+	if strings.TrimSpace(w.InstalledVersion) == "" {
+		return fmt.Sprintf("warning: unmet peer dependency: %s expects %s, but none is installed", w.Requester, expected)
+	}
+	return fmt.Sprintf("warning: unmet peer dependency: %s expects %s, but %s is installed", w.Requester, expected, w.InstalledVersion)
+}
+
+// ResolveOptions customizes version selection during dependency resolution.
+type ResolveOptions struct {
+	// Preferred maps a package name to a preferred exact version. When a
+	// version range is resolved, the preferred version is chosen if it exists
+	// in package metadata, satisfies the range, and does not match any
+	// AvoidRanges for that package.
+	Preferred map[string]string
+
+	// AvoidRanges maps a package name to SemVer ranges (typically vulnerable
+	// version ranges from security advisories) to exclude during version
+	// selection. If no safe version satisfies a requested range, selection
+	// falls back to the normal best match.
+	AvoidRanges map[string][]string
+}
+
+func (o ResolveOptions) preferredFor(pkgName string) string {
+	if len(o.Preferred) == 0 {
+		return ""
+	}
+	return o.Preferred[pkgName]
+}
+
+func (o ResolveOptions) avoidRangesFor(pkgName string) []string {
+	if len(o.AvoidRanges) == 0 {
+		return nil
+	}
+	return o.AvoidRanges[pkgName]
 }
 
 // Result holds the resolved root dependencies, the complete logical dependency
 // graph keyed by lockfile.PackageKey(name, version), and any non-fatal warnings
-// (such as skipped optional dependencies).
+// (such as skipped optional dependencies and unmet peer dependencies).
 type Result struct {
 	RootResolved map[string]string
 	Packages     map[string]lockfile.Package
 	Warnings     []string
+	PeerWarnings []PeerWarning
 }
 
 var opSpaceReplacer = strings.NewReplacer(
@@ -123,6 +173,23 @@ func isValidNameSegment(seg string) bool {
 // MatchVersion selects the best matching VersionMeta from meta for the given
 // npm versionRange, dist-tag, or exact version.
 func MatchVersion(versionRange string, meta *registry.PackageMeta) (registry.VersionMeta, error) {
+	return MatchVersionWithOptions(versionRange, meta, "", nil)
+}
+
+// MatchVersionWithOptions selects the best matching VersionMeta from meta for
+// the given npm versionRange, dist-tag, or exact version while honoring an
+// optional preferred exact version and SemVer ranges to avoid.
+//
+// If preferred exists in meta.Versions, satisfies versionRange, and does not
+// match any range in avoidRanges, preferred is returned. Otherwise, versions
+// matching any range in avoidRanges are excluded; if no safe version satisfies
+// versionRange, selection falls back to the normal best match.
+func MatchVersionWithOptions(
+	versionRange string,
+	meta *registry.PackageMeta,
+	preferred string,
+	avoidRanges []string,
+) (registry.VersionMeta, error) {
 	if meta == nil {
 		return registry.VersionMeta{}, errors.New("package metadata is nil")
 	}
@@ -131,10 +198,37 @@ func MatchVersion(versionRange string, meta *registry.PackageMeta) (registry.Ver
 	}
 
 	trimmed := strings.TrimSpace(versionRange)
+	pref := strings.TrimSpace(preferred)
+	avoid := compileAvoidConstraints(avoidRanges)
 
-	// 1. Empty, "*", or "latest": prefer dist-tags["latest"], then highest stable
-	// SemVer, falling back to highest overall SemVer if only prereleases exist.
+	// 1. Empty, "*", or "latest": prefer safe preferred version, then safe
+	// dist-tags["latest"], then highest safe stable SemVer (and safe prerelease
+	// only when no stable version exists in meta.Versions). If no safe version
+	// exists, fall back to unsafe preferred, then normal best match.
 	if trimmed == "" || trimmed == "*" || trimmed == "latest" {
+		if vm, ok := matchPreferredVersion(pref, meta, nil, avoid); ok {
+			return vm, nil
+		}
+		if len(avoid) > 0 {
+			if vm, ok := matchDistTag("latest", meta); ok && !isAvoidedVersion(vm.Version, avoid) {
+				return vm, nil
+			}
+			if vm, ok := pickHighestVersion(meta, func(v *semver.Version) bool {
+				return v.Prerelease() == "" && !isAvoidedSemver(v, avoid)
+			}); ok {
+				return vm, nil
+			}
+			if !hasStableVersion(meta) {
+				if vm, ok := pickHighestVersion(meta, func(v *semver.Version) bool {
+					return !isAvoidedSemver(v, avoid)
+				}); ok {
+					return vm, nil
+				}
+			}
+			if vm, ok := matchPreferredVersion(pref, meta, nil, nil); ok {
+				return vm, nil
+			}
+		}
 		if vm, ok := matchDistTag("latest", meta); ok {
 			return vm, nil
 		}
@@ -176,6 +270,21 @@ func MatchVersion(versionRange string, meta *registry.PackageMeta) (registry.Ver
 		return registry.VersionMeta{}, fmt.Errorf("invalid version range %q: %w", trimmed, err)
 	}
 
+	if vm, ok := matchPreferredVersion(pref, meta, constraint, avoid); ok {
+		return vm, nil
+	}
+
+	if len(avoid) > 0 {
+		if vm, ok := pickHighestVersion(meta, func(v *semver.Version) bool {
+			return constraint.Check(v) && !isAvoidedSemver(v, avoid)
+		}); ok {
+			return vm, nil
+		}
+		if vm, ok := matchPreferredVersion(pref, meta, constraint, nil); ok {
+			return vm, nil
+		}
+	}
+
 	if vm, ok := pickHighestVersion(meta, func(v *semver.Version) bool {
 		return constraint.Check(v)
 	}); ok {
@@ -183,6 +292,91 @@ func MatchVersion(versionRange string, meta *registry.PackageMeta) (registry.Ver
 	}
 
 	return registry.VersionMeta{}, fmt.Errorf("%w: %s", ErrVersionNotFound, specLabel(meta.Name, trimmed))
+}
+
+func hasStableVersion(meta *registry.PackageMeta) bool {
+	if meta == nil {
+		return false
+	}
+	for verKey := range meta.Versions {
+		v, err := semver.NewVersion(strings.TrimSpace(verKey))
+		if err == nil && v.Prerelease() == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func compileAvoidConstraints(avoidRanges []string) []*semver.Constraints {
+	if len(avoidRanges) == 0 {
+		return nil
+	}
+	out := make([]*semver.Constraints, 0, len(avoidRanges))
+	for _, raw := range avoidRanges {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		c, err := semver.NewConstraint(normalizeConstraint(trimmed))
+		if err != nil {
+			continue
+		}
+		c.IncludePrerelease = true
+		out = append(out, c)
+	}
+	return out
+}
+
+func isAvoidedSemver(v *semver.Version, avoid []*semver.Constraints) bool {
+	if v == nil || len(avoid) == 0 {
+		return false
+	}
+	for _, c := range avoid {
+		if c.Check(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAvoidedVersion(ver string, avoid []*semver.Constraints) bool {
+	if len(avoid) == 0 {
+		return false
+	}
+	v, err := semver.NewVersion(strings.TrimSpace(ver))
+	if err != nil {
+		return false
+	}
+	return isAvoidedSemver(v, avoid)
+}
+
+func matchPreferredVersion(
+	pref string,
+	meta *registry.PackageMeta,
+	constraint *semver.Constraints,
+	avoid []*semver.Constraints,
+) (registry.VersionMeta, bool) {
+	if pref == "" {
+		return registry.VersionMeta{}, false
+	}
+	vm, ok := meta.Versions[pref]
+	if !ok {
+		return registry.VersionMeta{}, false
+	}
+	v, err := semver.NewVersion(pref)
+	if err != nil {
+		if constraint != nil {
+			return registry.VersionMeta{}, false
+		}
+		return finalizeVersionMeta(meta, pref, vm), true
+	}
+	if constraint != nil && !constraint.Check(v) {
+		return registry.VersionMeta{}, false
+	}
+	if isAvoidedSemver(v, avoid) {
+		return registry.VersionMeta{}, false
+	}
+	return finalizeVersionMeta(meta, pref, vm), true
 }
 
 func matchDistTag(tag string, meta *registry.PackageMeta) (registry.VersionMeta, bool) {
@@ -460,6 +654,7 @@ func resolveEdge(
 	vCache *versionMetaCache,
 	edge depEdge,
 	parentLabel string,
+	opts ResolveOptions,
 ) (edgeResolution, error) {
 	if err := ctx.Err(); err != nil {
 		return edgeResolution{}, err
@@ -505,7 +700,12 @@ func resolveEdge(
 			return edgeResolution{}, fmt.Errorf("fetch metadata for %q (required by %s): %w", edge.name, parentLabel, err)
 		}
 
-		matched, err := MatchVersion(edge.versionRange, meta)
+		matched, err := MatchVersionWithOptions(
+			edge.versionRange,
+			meta,
+			opts.preferredFor(edge.name),
+			opts.avoidRangesFor(edge.name),
+		)
 		if err != nil {
 			if edge.optional && ctx.Err() == nil && errors.Is(err, ErrVersionNotFound) {
 				return edgeResolution{
@@ -549,100 +749,28 @@ func resolveEdge(
 	}, nil
 }
 
-// Resolve builds the complete logical dependency graph for rootDeps using
-// bounded concurrent BFS resolution and singleflight metadata caching.
-// It delegates to ResolveGraph with all rootDeps marked as required.
-func Resolve(ctx context.Context, fetcher MetaFetcher, rootDeps map[string]string, maxConcurrency int) (*Result, error) {
-	return ResolveGraph(ctx, fetcher, RootDeps{Required: rootDeps}, maxConcurrency)
+type resolveState struct {
+	cache          *metaCache
+	vCache         *versionMetaCache
+	maxConcurrency int
+	opts           ResolveOptions
+
+	res          *Result
+	visited      map[string]bool
+	enrichedLibc map[string][]string
+	peerDecls    map[string]peerDecl
+
+	rootReqNames []string
+	rootPeer     map[string]string
+	rootPeerMeta map[string]registry.PeerDepMeta
 }
 
-// ResolveGraph builds the complete host-independent logical dependency graph
-// for root (including both required dependencies and optionalDependencies)
-// using bounded concurrent BFS resolution and singleflight metadata caching.
-func ResolveGraph(ctx context.Context, fetcher MetaFetcher, root RootDeps, maxConcurrency int) (*Result, error) {
-	if fetcher == nil {
-		return nil, errors.New("metadata fetcher is nil")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if maxConcurrency <= 0 {
-		maxConcurrency = DefaultConcurrency
-	}
+func (s *resolveState) expandWave(ctx context.Context, wave []resolvedNode) error {
+	var mu sync.Mutex
 
-	res := &Result{
-		RootResolved: make(map[string]string, len(root.Required)+len(root.Optional)),
-		Packages:     make(map[string]lockfile.Package),
-	}
-	if len(root.Required) == 0 && len(root.Optional) == 0 {
-		return res, nil
-	}
-
-	rootEdges, rootReqNames, err := collectEdges(root.Required, root.Optional, "root")
-	if err != nil {
-		return nil, err
-	}
-
-	cache := newMetaCache(fetcher)
-	var vCache *versionMetaCache
-	if vf, ok := fetcher.(VersionMetaFetcher); ok {
-		vCache = newVersionMetaCache(vf)
-	}
-
-	visited := make(map[string]bool)
-	enrichedLibc := make(map[string][]string)
-
-	var (
-		mu   sync.Mutex
-		wave []resolvedNode
-	)
-
-	// Wave 0: resolve all root required and optional dependencies concurrently.
-	g, gCtx := errgroup.WithContext(ctx)
-	g.SetLimit(maxConcurrency)
-
-	for _, edge := range rootEdges {
-		g.Go(func() error {
-			edgeRes, err := resolveEdge(gCtx, cache, vCache, edge, "root")
-			if err != nil {
-				return err
-			}
-			if edgeRes.skipped {
-				mu.Lock()
-				res.Warnings = append(res.Warnings, edgeRes.warning)
-				mu.Unlock()
-				return nil
-			}
-
-			key := lockfile.PackageKey(edge.name, edgeRes.version)
-			libc := normalizeStringSlice(edgeRes.meta.Libc)
-
-			mu.Lock()
-			res.RootResolved[edge.name] = edgeRes.version
-			if len(libc) > 0 && len(enrichedLibc[key]) == 0 {
-				enrichedLibc[key] = libc
-			}
-			if !visited[key] {
-				visited[key] = true
-				wave = append(wave, resolvedNode{
-					name:    edge.name,
-					version: edgeRes.version,
-					meta:    edgeRes.meta,
-				})
-			}
-			mu.Unlock()
-			return nil
-		})
-	}
-	if err := g.Wait(); err != nil {
-		return nil, err
-	}
-
-	// Subsequent BFS waves: resolve transitive dependencies and optionalDependencies
-	// for newly visited nodes.
 	for len(wave) > 0 {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 
 		slices.SortFunc(wave, func(a, b resolvedNode) int {
@@ -654,7 +782,14 @@ func ResolveGraph(ctx context.Context, fetcher MetaFetcher, root RootDeps, maxCo
 			parentKey := lockfile.PackageKey(node.name, node.version)
 			edges, _, err := collectEdges(node.meta.Dependencies, node.meta.OptionalDependencies, parentKey)
 			if err != nil {
-				return nil, err
+				return err
+			}
+			decl, err := normalizePeerDecl(node.meta.PeerDependencies, node.meta.PeerDependenciesMeta, parentKey)
+			if err != nil {
+				return err
+			}
+			if len(decl.deps) > 0 {
+				s.peerDecls[parentKey] = decl
 			}
 			nodeEdges[idx] = edges
 		}
@@ -664,7 +799,7 @@ func ResolveGraph(ctx context.Context, fetcher MetaFetcher, root RootDeps, maxCo
 		var nextWave []resolvedNode
 
 		wg, wgCtx := errgroup.WithContext(ctx)
-		wg.SetLimit(maxConcurrency)
+		wg.SetLimit(s.maxConcurrency)
 
 		for idx, node := range wave {
 			edges := nodeEdges[idx]
@@ -677,13 +812,13 @@ func ResolveGraph(ctx context.Context, fetcher MetaFetcher, root RootDeps, maxCo
 
 			for _, edge := range edges {
 				wg.Go(func() error {
-					edgeRes, err := resolveEdge(wgCtx, cache, vCache, edge, parentKey)
+					edgeRes, err := resolveEdge(wgCtx, s.cache, s.vCache, edge, parentKey, s.opts)
 					if err != nil {
 						return err
 					}
 					if edgeRes.skipped {
 						mu.Lock()
-						res.Warnings = append(res.Warnings, edgeRes.warning)
+						s.res.Warnings = append(s.res.Warnings, edgeRes.warning)
 						mu.Unlock()
 						return nil
 					}
@@ -703,11 +838,11 @@ func ResolveGraph(ctx context.Context, fetcher MetaFetcher, root RootDeps, maxCo
 						}
 						childDepsPerNode[nodeIdx][edge.name] = edgeRes.version
 					}
-					if len(libc) > 0 && len(enrichedLibc[childKey]) == 0 {
-						enrichedLibc[childKey] = libc
+					if len(libc) > 0 && len(s.enrichedLibc[childKey]) == 0 {
+						s.enrichedLibc[childKey] = libc
 					}
-					if !visited[childKey] {
-						visited[childKey] = true
+					if !s.visited[childKey] {
+						s.visited[childKey] = true
 						nextWave = append(nextWave, resolvedNode{
 							name:    edge.name,
 							version: edgeRes.version,
@@ -721,12 +856,12 @@ func ResolveGraph(ctx context.Context, fetcher MetaFetcher, root RootDeps, maxCo
 		}
 
 		if err := wg.Wait(); err != nil {
-			return nil, err
+			return err
 		}
 
 		for idx, node := range wave {
 			key := lockfile.PackageKey(node.name, node.version)
-			res.Packages[key] = lockfile.Package{
+			s.res.Packages[key] = lockfile.Package{
 				Name:                 node.name,
 				Version:              node.version,
 				Resolved:             node.meta.Dist.Tarball,
@@ -743,45 +878,201 @@ func ResolveGraph(ctx context.Context, fetcher MetaFetcher, root RootDeps, maxCo
 		wave = nextWave
 	}
 
-	// Post-processing: compute Optional flags deterministically by traversing
-	// only required Dependencies edges starting from effective required root
-	// dependencies, and apply any enriched libc metadata consistently.
+	return nil
+}
+
+func (s *resolveState) applyEnrichedLibcAndOptionalFlags() {
 	requiredReachable := make(map[string]bool)
-	queue := make([]string, 0, len(rootReqNames))
-	for _, name := range rootReqNames {
-		if ver, ok := res.RootResolved[name]; ok {
-			key := lockfile.PackageKey(name, ver)
-			if _, exists := res.Packages[key]; exists && !requiredReachable[key] {
-				requiredReachable[key] = true
-				queue = append(queue, key)
-			}
-		}
-	}
-	for len(queue) > 0 {
-		currKey := queue[0]
-		queue = queue[1:]
-		pkg := res.Packages[currKey]
-		for _, depName := range sortedMapKeys(pkg.Dependencies) {
-			depVer := pkg.Dependencies[depName]
-			depKey := lockfile.PackageKey(depName, depVer)
-			if _, exists := res.Packages[depKey]; exists && !requiredReachable[depKey] {
-				requiredReachable[depKey] = true
-				queue = append(queue, depKey)
-			}
+	queue := make([]string, 0, len(s.rootReqNames)+len(s.rootPeer))
+
+	enqueue := func(key string) {
+		if _, exists := s.res.Packages[key]; exists && !requiredReachable[key] {
+			requiredReachable[key] = true
+			queue = append(queue, key)
 		}
 	}
 
-	for key, pkg := range res.Packages {
+	for _, name := range s.rootReqNames {
+		if ver, ok := s.res.RootResolved[name]; ok {
+			enqueue(lockfile.PackageKey(name, ver))
+		}
+	}
+	for _, name := range sortedMapKeys(s.rootPeer) {
+		if s.rootPeerMeta[name].Optional {
+			continue
+		}
+		if ver, ok := s.res.RootResolved[name]; ok {
+			enqueue(lockfile.PackageKey(name, ver))
+		}
+	}
+
+	for head := 0; head < len(queue); head++ {
+		currKey := queue[head]
+		pkg := s.res.Packages[currKey]
+		for _, depName := range sortedMapKeys(pkg.Dependencies) {
+			depVer := pkg.Dependencies[depName]
+			enqueue(lockfile.PackageKey(depName, depVer))
+		}
+		decl := s.peerDecls[currKey]
+		for _, peerName := range sortedMapKeys(pkg.PeerDependencies) {
+			if decl.meta[peerName].Optional {
+				continue
+			}
+			peerVer := pkg.PeerDependencies[peerName]
+			enqueue(lockfile.PackageKey(peerName, peerVer))
+		}
+	}
+
+	for key, pkg := range s.res.Packages {
 		if len(pkg.Libc) == 0 {
-			if libc := enrichedLibc[key]; len(libc) > 0 {
+			if libc := s.enrichedLibc[key]; len(libc) > 0 {
 				pkg.Libc = slices.Clone(libc)
 			}
 		}
 		pkg.Optional = !requiredReachable[key]
-		res.Packages[key] = pkg
+		s.res.Packages[key] = pkg
+	}
+}
+
+// Resolve builds the complete logical dependency graph for rootDeps using
+// bounded concurrent BFS resolution and singleflight metadata caching.
+// It delegates to ResolveGraph with all rootDeps marked as required.
+func Resolve(ctx context.Context, fetcher MetaFetcher, rootDeps map[string]string, maxConcurrency int) (*Result, error) {
+	return ResolveGraph(ctx, fetcher, RootDeps{Required: rootDeps}, maxConcurrency)
+}
+
+// ResolveGraph builds the complete host-independent logical dependency graph
+// for root (including required, optional, and peer dependencies) using bounded
+// concurrent BFS resolution and singleflight metadata caching.
+func ResolveGraph(ctx context.Context, fetcher MetaFetcher, root RootDeps, maxConcurrency int) (*Result, error) {
+	return ResolveGraphWithOptions(ctx, fetcher, root, maxConcurrency, ResolveOptions{})
+}
+
+// ResolveGraphWithOptions builds the complete host-independent logical
+// dependency graph for root while honoring opts (Preferred versions and
+// AvoidRanges) and automatically resolving peerDependencies using pnpm/Bun
+// fixed-point semantics.
+func ResolveGraphWithOptions(
+	ctx context.Context,
+	fetcher MetaFetcher,
+	root RootDeps,
+	maxConcurrency int,
+	opts ResolveOptions,
+) (*Result, error) {
+	if fetcher == nil {
+		return nil, errors.New("metadata fetcher is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if maxConcurrency <= 0 {
+		maxConcurrency = DefaultConcurrency
 	}
 
+	res := &Result{
+		RootResolved: make(map[string]string, len(root.Required)+len(root.Optional)+len(root.Peer)),
+		Packages:     make(map[string]lockfile.Package),
+	}
+	if len(root.Required) == 0 && len(root.Optional) == 0 && len(root.Peer) == 0 {
+		return res, nil
+	}
+
+	rootEdges, rootReqNames, err := collectEdges(root.Required, root.Optional, "root")
+	if err != nil {
+		return nil, err
+	}
+
+	rootPeerDecl, err := normalizePeerDecl(root.Peer, root.PeerMeta, "root")
+	if err != nil {
+		return nil, err
+	}
+
+	cache := newMetaCache(fetcher)
+	var vCache *versionMetaCache
+	if vf, ok := fetcher.(VersionMetaFetcher); ok {
+		vCache = newVersionMetaCache(vf)
+	}
+
+	state := &resolveState{
+		cache:          cache,
+		vCache:         vCache,
+		maxConcurrency: maxConcurrency,
+		opts:           opts,
+		res:            res,
+		visited:        make(map[string]bool),
+		enrichedLibc:   make(map[string][]string),
+		peerDecls:      make(map[string]peerDecl),
+		rootReqNames:   rootReqNames,
+		rootPeer:       rootPeerDecl.deps,
+		rootPeerMeta:   rootPeerDecl.meta,
+	}
+
+	var (
+		mu   sync.Mutex
+		wave []resolvedNode
+	)
+
+	// Phase A (Wave 0): resolve all root required and optional dependencies concurrently.
+	if len(rootEdges) > 0 {
+		g, gCtx := errgroup.WithContext(ctx)
+		g.SetLimit(maxConcurrency)
+
+		for _, edge := range rootEdges {
+			g.Go(func() error {
+				edgeRes, err := resolveEdge(gCtx, cache, vCache, edge, "root", opts)
+				if err != nil {
+					return err
+				}
+				if edgeRes.skipped {
+					mu.Lock()
+					res.Warnings = append(res.Warnings, edgeRes.warning)
+					mu.Unlock()
+					return nil
+				}
+
+				key := lockfile.PackageKey(edge.name, edgeRes.version)
+				libc := normalizeStringSlice(edgeRes.meta.Libc)
+
+				mu.Lock()
+				res.RootResolved[edge.name] = edgeRes.version
+				if len(libc) > 0 && len(state.enrichedLibc[key]) == 0 {
+					state.enrichedLibc[key] = libc
+				}
+				if !state.visited[key] {
+					state.visited[key] = true
+					wave = append(wave, resolvedNode{
+						name:    edge.name,
+						version: edgeRes.version,
+						meta:    edgeRes.meta,
+					})
+				}
+				mu.Unlock()
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return nil, err
+		}
+
+		// Phase A (transitive waves): resolve transitive dependencies and optionalDependencies.
+		if err := state.expandWave(ctx, wave); err != nil {
+			return nil, err
+		}
+	}
+
+	state.applyEnrichedLibcAndOptionalFlags()
+
+	// Phase B: fixed-point peerDependencies resolution.
+	if err := state.resolvePeers(ctx); err != nil {
+		return nil, err
+	}
+
+	// Deterministic warning order: sort non-peer warnings first, then append
+	// peer warnings in their canonical (Requester, PeerName) ascending order.
 	slices.Sort(res.Warnings)
+	for _, pw := range res.PeerWarnings {
+		res.Warnings = append(res.Warnings, pw.String())
+	}
 
 	return res, nil
 }

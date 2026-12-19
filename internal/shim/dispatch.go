@@ -22,6 +22,8 @@ const (
 	ModeN1   Mode = "n1"
 	ModeNode Mode = "node"
 	ModeN1X  Mode = "n1x"
+	ModeNPM  Mode = "npm"
+	ModeNPX  Mode = "npx"
 )
 
 // ExecFunc executes binary with CLI arguments (without argv[0]) and environment
@@ -46,6 +48,10 @@ func DetectMode(argv0 string) Mode {
 		return ModeNode
 	case "n1x":
 		return ModeN1X
+	case "npm":
+		return ModeNPM
+	case "npx":
+		return ModeNPX
 	default:
 		return ModeN1
 	}
@@ -107,10 +113,73 @@ func RunNodeShim(ctx context.Context, args []string, workDir string, stderr io.W
 		execFn = ExecBinary
 	}
 
-	cfg, err := config.Load()
+	res, _, ok := resolveActiveNode(ctx, workDir, stderr)
+	if !ok {
+		return 1
+	}
+
+	env := PrependPath(os.Environ(), res.BinDir)
+	return invokeExec(res.NodeBin, args, env, stderr, execFn)
+}
+
+// RunBundledCLIShim resolves (and installs if missing) the active Node.js
+// toolchain for workDir, locates the bundled "npm" or "npx" CLI entrypoint,
+// prepends the toolchain bin directory to PATH, and delegates execution to
+// execFn without emitting warnings or hints.
+func RunBundledCLIShim(ctx context.Context, tool string, args []string, workDir string, stderr io.Writer, execFn ExecFunc) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	if execFn == nil {
+		execFn = ExecBinary
+	}
+
+	relCLIPath, err := toolchain.CurrentPlatform().BundledCLIRelPath(tool)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "n1: %v\n", err)
 		return 1
+	}
+
+	res, exePath, ok := resolveActiveNode(ctx, workDir, stderr)
+	if !ok {
+		return 1
+	}
+
+	env := PrependPath(os.Environ(), res.BinDir)
+
+	if strings.TrimSpace(res.Dir) != "" {
+		cliJS := filepath.Join(res.Dir, relCLIPath)
+		if isExistingFile(cliJS) {
+			cliArgs := make([]string, 0, len(args)+1)
+			cliArgs = append(cliArgs, cliJS)
+			cliArgs = append(cliArgs, args...)
+			return invokeExec(res.NodeBin, cliArgs, env, stderr, execFn)
+		}
+	}
+
+	if runtime.GOOS != "windows" && strings.TrimSpace(res.BinDir) != "" {
+		fallbackBin := filepath.Join(res.BinDir, tool)
+		if isExistingFile(fallbackBin) {
+			if exePath != "" && sameExecutablePath(fallbackBin, exePath) {
+				_, _ = fmt.Fprintf(stderr, "n1: refusing to exec self (%s)\n", fallbackBin)
+				return 1
+			}
+			return invokeExec(fallbackBin, args, env, stderr, execFn)
+		}
+	}
+
+	_, _ = fmt.Fprintf(stderr, "n1: bundled %s not found in Node.js v%s (%s)\n", tool, res.Version, res.Dir)
+	return 1
+}
+
+func resolveActiveNode(ctx context.Context, workDir string, stderr io.Writer) (*toolchain.ActiveResolution, string, bool) {
+	cfg, err := config.Load()
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "n1: %v\n", err)
+		return nil, "", false
 	}
 
 	mgr := toolchain.NewManager(cfg)
@@ -118,30 +187,40 @@ func RunNodeShim(ctx context.Context, args []string, workDir string, stderr io.W
 	res, err := mgr.EnsureActive(ctx, workDir, stderr)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "n1: %v\n", err)
-		return 1
+		return nil, "", false
 	}
 	if res == nil || strings.TrimSpace(res.NodeBin) == "" {
 		_, _ = fmt.Fprintln(stderr, "n1: failed to resolve active node binary")
-		return 1
+		return nil, "", false
 	}
 
-	if exePath, exeErr := os.Executable(); exeErr == nil && exePath != "" {
-		if sameExecutablePath(res.NodeBin, exePath) {
-			_, _ = fmt.Fprintf(stderr, "n1: refusing to exec self (%s)\n", res.NodeBin)
-			return 1
-		}
+	exePath, exeErr := os.Executable()
+	if exeErr != nil {
+		exePath = ""
+	}
+	if exePath != "" && sameExecutablePath(res.NodeBin, exePath) {
+		_, _ = fmt.Fprintf(stderr, "n1: refusing to exec self (%s)\n", res.NodeBin)
+		return nil, "", false
 	}
 
-	env := PrependPath(os.Environ(), res.BinDir)
-	code, err := execFn(res.NodeBin, args, env)
+	return res, exePath, true
+}
+
+func invokeExec(binary string, args, env []string, stderr io.Writer, execFn ExecFunc) int {
+	code, err := execFn(binary, args, env)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "n1: exec %s: %v\n", res.NodeBin, err)
+		_, _ = fmt.Fprintf(stderr, "n1: exec %s: %v\n", binary, err)
 		if code != 0 {
 			return code
 		}
 		return 1
 	}
 	return code
+}
+
+func isExistingFile(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.Mode().IsRegular()
 }
 
 func samePathDir(a, b string) bool {

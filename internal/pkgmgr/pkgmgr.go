@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/tako-dayo8/n1/internal/audit"
 	"github.com/tako-dayo8/n1/internal/config"
 	"github.com/tako-dayo8/n1/internal/linker"
 	"github.com/tako-dayo8/n1/internal/lockfile"
@@ -30,8 +31,8 @@ var (
 	// sync with package.json when --frozen-lockfile is requested.
 	ErrFrozenLockfile = errors.New("n1.lock is missing or out of sync with package.json")
 
-	// ErrPackageNotInManifest indicates that a package requested for removal is
-	// not declared in package.json dependencies, devDependencies, or optionalDependencies.
+	// ErrPackageNotInManifest indicates that a package requested for removal,
+	// update, or outdated inspection is not declared in package.json.
 	ErrPackageNotInManifest = errors.New("package not found in package.json")
 
 	// ErrUnsupportedPlatform indicates that a required package does not support
@@ -49,6 +50,7 @@ type GraphReport struct {
 type Manager struct {
 	Config         *config.Config
 	Registry       *registry.Client
+	AuditClient    *audit.Client
 	Store          *store.Store
 	Linker         linker.Linker
 	Platform       platform.Platform
@@ -57,7 +59,7 @@ type Manager struct {
 }
 
 // NewManager constructs a Manager configured from cfg with default registry,
-// store, hoisted linker, and concurrency settings.
+// audit client, store, hoisted linker, and concurrency settings.
 func NewManager(cfg *config.Config) *Manager {
 	if cfg == nil {
 		return &Manager{
@@ -68,6 +70,7 @@ func NewManager(cfg *config.Config) *Manager {
 	return &Manager{
 		Config:      cfg,
 		Registry:    registry.NewClient(cfg.Registry, cfg.MetadataCacheDir()),
+		AuditClient: audit.NewClient(cfg.Registry),
 		Store:       store.New(cfg.StoreDir(), cfg.TmpDir()),
 		Linker:      linker.NewHoistedLinker(),
 		Concurrency: resolver.DefaultConcurrency,
@@ -153,10 +156,10 @@ func (m *Manager) Install(ctx context.Context, startDir string, frozen bool) (*I
 	}
 
 	var verErr *lockfile.VersionError
-	isV1Lockfile := errors.As(lfErr, &verErr) && verErr.Got == 1
+	isVersionMismatch := errors.As(lfErr, &verErr)
 
 	if frozen {
-		if isV1Lockfile {
+		if isVersionMismatch {
 			return nil, fmt.Errorf("%w: %w; re-run \"n1 install\" without --frozen-lockfile to regenerate it", ErrFrozenLockfile, lfErr)
 		}
 		if lfErr != nil {
@@ -170,15 +173,17 @@ func (m *Manager) Install(ctx context.Context, startDir string, frozen bool) (*I
 		return nil, err
 	}
 
-	if isV1Lockfile {
-		m.progressf("%s was created by an older n1 (lockfile_version 1); regenerating it with optionalDependencies support\n", lockfile.LockfileName)
+	if isVersionMismatch {
+		wantVer := verErr.Want
+		if wantVer == 0 {
+			wantVer = lockfile.CurrentVersion
+		}
+		m.progressf("%s uses version %d (current is %d); re-resolving dependencies...\n",
+			lockfile.LockfileName, verErr.Got, wantVer)
 	}
 
-	rootDeps := resolver.RootDeps{
-		Required: mergeRootDeps(pkg),
-		Optional: pkg.OptionalDependencies,
-	}
-	if len(rootDeps.Required) > 0 || len(rootDeps.Optional) > 0 {
+	rootDeps := rootDepsFromPackageJSON(pkg)
+	if hasAnyRootDeps(rootDeps) {
 		m.progressf("Resolving dependencies...\n")
 	}
 
@@ -328,10 +333,7 @@ func (m *Manager) Add(ctx context.Context, startDir string, specs []string, save
 		}
 	}
 
-	res, err := resolver.ResolveGraph(ctx, fetcher, resolver.RootDeps{
-		Required: mergeRootDeps(nextPkg),
-		Optional: nextPkg.OptionalDependencies,
-	}, conc)
+	res, err := resolver.ResolveGraph(ctx, fetcher, rootDepsFromPackageJSON(nextPkg), conc)
 	if err != nil {
 		return nil, err
 	}
@@ -408,10 +410,7 @@ func (m *Manager) Remove(ctx context.Context, startDir string, names []string) (
 
 	nextPkg := clonePackageJSON(pkg)
 	for _, name := range cleaned {
-		_, inDeps := nextPkg.Dependencies[name]
-		_, inDevDeps := nextPkg.DevDependencies[name]
-		_, inOptDeps := nextPkg.OptionalDependencies[name]
-		if !inDeps && !inDevDeps && !inOptDeps {
+		if !isPackageDeclared(nextPkg, name) {
 			return nil, fmt.Errorf("%q: %w", name, ErrPackageNotInManifest)
 		}
 	}
@@ -420,6 +419,8 @@ func (m *Manager) Remove(ctx context.Context, startDir string, names []string) (
 		delete(nextPkg.Dependencies, name)
 		delete(nextPkg.DevDependencies, name)
 		delete(nextPkg.OptionalDependencies, name)
+		delete(nextPkg.PeerDependencies, name)
+		delete(nextPkg.PeerDependenciesMeta, name)
 	}
 	if len(nextPkg.Dependencies) == 0 {
 		nextPkg.Dependencies = nil
@@ -429,6 +430,12 @@ func (m *Manager) Remove(ctx context.Context, startDir string, names []string) (
 	}
 	if len(nextPkg.OptionalDependencies) == 0 {
 		nextPkg.OptionalDependencies = nil
+	}
+	if len(nextPkg.PeerDependencies) == 0 {
+		nextPkg.PeerDependencies = nil
+	}
+	if len(nextPkg.PeerDependenciesMeta) == 0 {
+		nextPkg.PeerDependenciesMeta = nil
 	}
 
 	if err := m.Config.EnsureDirs(); err != nil {
@@ -440,11 +447,8 @@ func (m *Manager) Remove(ctx context.Context, startDir string, names []string) (
 		return nil, err
 	}
 
-	remainingRootDeps := resolver.RootDeps{
-		Required: mergeRootDeps(nextPkg),
-		Optional: nextPkg.OptionalDependencies,
-	}
-	if len(remainingRootDeps.Required) > 0 || len(remainingRootDeps.Optional) > 0 {
+	remainingRootDeps := rootDepsFromPackageJSON(nextPkg)
+	if hasAnyRootDeps(remainingRootDeps) {
 		m.progressf("Resolving dependencies...\n")
 	}
 
@@ -613,6 +617,10 @@ func (m *Manager) progressf(format string, args ...any) {
 
 func (m *Manager) emitWarnings(warnings []string) {
 	for _, w := range warnings {
+		if strings.HasPrefix(strings.ToLower(w), "warning:") {
+			m.progressf("%s\n", w)
+			continue
+		}
 		m.progressf("Warning: %s\n", w)
 	}
 }
@@ -682,6 +690,70 @@ func mergeRootDeps(pkg *project.PackageJSON) map[string]string {
 	return merged
 }
 
+func (m *Manager) auditClient() *audit.Client {
+	if m != nil && m.AuditClient != nil {
+		return m.AuditClient
+	}
+	regURL := ""
+	if m != nil && m.Registry != nil {
+		regURL = strings.TrimSpace(m.Registry.RegistryURL)
+	}
+	if regURL == "" && m != nil && m.Config != nil {
+		regURL = strings.TrimSpace(m.Config.Registry)
+	}
+	return audit.NewClient(regURL)
+}
+
+func convertPeerMetaToRegistry(meta map[string]project.PeerDepMeta) map[string]registry.PeerDepMeta {
+	if len(meta) == 0 {
+		return nil
+	}
+	out := make(map[string]registry.PeerDepMeta, len(meta))
+	for k, v := range meta {
+		if !v.Optional {
+			continue
+		}
+		out[k] = registry.PeerDepMeta{Optional: true}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func convertPeerMetaToLockfile(meta map[string]project.PeerDepMeta) map[string]lockfile.PeerDepMeta {
+	if len(meta) == 0 {
+		return nil
+	}
+	out := make(map[string]lockfile.PeerDepMeta, len(meta))
+	for k, v := range meta {
+		if !v.Optional {
+			continue
+		}
+		out[k] = lockfile.PeerDepMeta{Optional: true}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func rootDepsFromPackageJSON(pkg *project.PackageJSON) resolver.RootDeps {
+	if pkg == nil {
+		return resolver.RootDeps{}
+	}
+	return resolver.RootDeps{
+		Required: mergeRootDeps(pkg),
+		Optional: pkg.OptionalDependencies,
+		Peer:     pkg.PeerDependencies,
+		PeerMeta: convertPeerMetaToRegistry(pkg.PeerDependenciesMeta),
+	}
+}
+
+func hasAnyRootDeps(rootDeps resolver.RootDeps) bool {
+	return len(rootDeps.Required) > 0 || len(rootDeps.Optional) > 0 || len(rootDeps.Peer) > 0
+}
+
 func buildLockfile(pkg *project.PackageJSON, res *resolver.Result) *lockfile.Lockfile {
 	lf := &lockfile.Lockfile{
 		LockfileVersion: lockfile.CurrentVersion,
@@ -690,6 +762,8 @@ func buildLockfile(pkg *project.PackageJSON, res *resolver.Result) *lockfile.Loc
 			Dependencies:         cloneNonEmptyMap(pkg.Dependencies),
 			DevDependencies:      cloneNonEmptyMap(pkg.DevDependencies),
 			OptionalDependencies: cloneNonEmptyMap(pkg.OptionalDependencies),
+			PeerDependencies:     cloneNonEmptyMap(pkg.PeerDependencies),
+			PeerDependenciesMeta: convertPeerMetaToLockfile(pkg.PeerDependenciesMeta),
 		},
 	}
 	if res != nil {
@@ -709,6 +783,7 @@ func buildLockfile(pkg *project.PackageJSON, res *resolver.Result) *lockfile.Loc
 					Bin:                  cloneNonEmptyMap(p.Bin),
 					Dependencies:         cloneNonEmptyMap(p.Dependencies),
 					OptionalDependencies: cloneNonEmptyMap(p.OptionalDependencies),
+					PeerDependencies:     cloneNonEmptyMap(p.PeerDependencies),
 				})
 			}
 		}
@@ -829,6 +904,21 @@ func BuildLinkerGraph(
 				return linker.Graph{}, GraphReport{}, err
 			}
 		}
+		for _, peerName := range slices.Sorted(maps.Keys(p.PeerDependencies)) {
+			peerVer := p.PeerDependencies[peerName]
+			if peerName == p.Name && peerVer == p.Version {
+				continue
+			}
+			if _, inDeps := p.Dependencies[peerName]; inDeps {
+				continue
+			}
+			if _, inOpt := p.OptionalDependencies[peerName]; inOpt {
+				continue
+			}
+			if err := addChild(peerName, peerVer); err != nil {
+				return linker.Graph{}, GraphReport{}, err
+			}
+		}
 
 		storeDir := ""
 		if st != nil {
@@ -891,6 +981,8 @@ func clonePackageJSON(pkg *project.PackageJSON) *project.PackageJSON {
 		Dependencies:         maps.Clone(pkg.Dependencies),
 		DevDependencies:      maps.Clone(pkg.DevDependencies),
 		OptionalDependencies: maps.Clone(pkg.OptionalDependencies),
+		PeerDependencies:     maps.Clone(pkg.PeerDependencies),
+		PeerDependenciesMeta: maps.Clone(pkg.PeerDependenciesMeta),
 		Bin:                  pkg.Bin,
 	}
 	if pkg.Engines != nil {

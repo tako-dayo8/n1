@@ -31,6 +31,11 @@ type Engines struct {
 	Node string `json:"node,omitempty"`
 }
 
+// PeerDepMeta describes optional metadata in package.json peerDependenciesMeta.
+type PeerDepMeta struct {
+	Optional bool `json:"optional,omitempty"`
+}
+
 // PackageJSON represents the fields of package.json managed by n1, preserving
 // any unknown top-level keys verbatim in Extra across read/write round-trips.
 type PackageJSON struct {
@@ -42,28 +47,33 @@ type PackageJSON struct {
 	Dependencies         map[string]string          `json:"dependencies,omitempty"`
 	DevDependencies      map[string]string          `json:"devDependencies,omitempty"`
 	OptionalDependencies map[string]string          `json:"optionalDependencies,omitempty"`
+	PeerDependencies     map[string]string          `json:"peerDependencies,omitempty"`
+	PeerDependenciesMeta map[string]PeerDepMeta     `json:"peerDependenciesMeta,omitempty"`
 	Engines              *Engines                   `json:"engines,omitempty"`
 	Bin                  any                        `json:"bin,omitempty"`
 	Extra                map[string]json.RawMessage `json:"-"`
 }
 
 type knownPackageJSON struct {
-	Name                 string            `json:"name,omitempty"`
-	Version              string            `json:"version,omitempty"`
-	Description          string            `json:"description,omitempty"`
-	Private              bool              `json:"private,omitempty"`
-	Scripts              map[string]string `json:"scripts,omitempty"`
-	Dependencies         map[string]string `json:"dependencies,omitempty"`
-	DevDependencies      map[string]string `json:"devDependencies,omitempty"`
-	OptionalDependencies map[string]string `json:"optionalDependencies,omitempty"`
-	Engines              *Engines          `json:"engines,omitempty"`
-	Bin                  any               `json:"bin,omitempty"`
+	Name                 string                 `json:"name,omitempty"`
+	Version              string                 `json:"version,omitempty"`
+	Description          string                 `json:"description,omitempty"`
+	Private              bool                   `json:"private,omitempty"`
+	Scripts              map[string]string      `json:"scripts,omitempty"`
+	Dependencies         map[string]string      `json:"dependencies,omitempty"`
+	DevDependencies      map[string]string      `json:"devDependencies,omitempty"`
+	OptionalDependencies map[string]string      `json:"optionalDependencies,omitempty"`
+	PeerDependencies     map[string]string      `json:"peerDependencies,omitempty"`
+	PeerDependenciesMeta map[string]PeerDepMeta `json:"peerDependenciesMeta,omitempty"`
+	Engines              *Engines               `json:"engines,omitempty"`
+	Bin                  any                    `json:"bin,omitempty"`
 }
 
 func isKnownPackageJSONKey(key string) bool {
 	switch key {
 	case "name", "version", "description", "private", "scripts",
 		"dependencies", "devDependencies", "optionalDependencies",
+		"peerDependencies", "peerDependenciesMeta",
 		"engines", "bin":
 		return true
 	default:
@@ -119,6 +129,14 @@ func (p *PackageJSON) UnmarshalJSON(data []byte) error {
 			if err := json.Unmarshal(val, &parsed.OptionalDependencies); err != nil {
 				return fmt.Errorf("unmarshal optionalDependencies: %w", err)
 			}
+		case "peerDependencies":
+			if err := json.Unmarshal(val, &parsed.PeerDependencies); err != nil {
+				return fmt.Errorf("unmarshal peerDependencies: %w", err)
+			}
+		case "peerDependenciesMeta":
+			if err := json.Unmarshal(val, &parsed.PeerDependenciesMeta); err != nil {
+				return fmt.Errorf("unmarshal peerDependenciesMeta: %w", err)
+			}
 		case "engines":
 			if err := json.Unmarshal(val, &parsed.Engines); err != nil {
 				return fmt.Errorf("unmarshal engines: %w", err)
@@ -151,6 +169,8 @@ func (p PackageJSON) MarshalJSON() ([]byte, error) {
 		Dependencies:         p.Dependencies,
 		DevDependencies:      p.DevDependencies,
 		OptionalDependencies: p.OptionalDependencies,
+		PeerDependencies:     p.PeerDependencies,
+		PeerDependenciesMeta: p.PeerDependenciesMeta,
 		Engines:              p.Engines,
 		Bin:                  p.Bin,
 	}
