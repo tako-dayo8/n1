@@ -11,8 +11,6 @@ import (
 	"github.com/tako-dayo8/n1/internal/toolchain"
 )
 
-const deprecatedUseWarning = `Warning: "n1 use" is deprecated and will be removed in Phase 2; use "n1 node use" instead.`
-
 func newNodeUseCmd(opts Options) *cobra.Command {
 	var global bool
 
@@ -21,25 +19,6 @@ func newNodeUseCmd(opts Options) *cobra.Command {
 		Short: "Install and switch to a Node.js version",
 		Args:  cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runNodeUse(cmd, opts, args, global)
-		},
-	}
-
-	cmd.Flags().BoolVarP(&global, "global", "g", false, "Set the global default Node.js version")
-	return cmd
-}
-
-func newUseCmd(opts Options) *cobra.Command {
-	var global bool
-
-	cmd := &cobra.Command{
-		Use:   "use <version>",
-		Short: `Install and switch to a Node.js version (deprecated: use "n1 node use")`,
-		Args:  cobra.ArbitraryArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if _, err := fmt.Fprintln(cmd.ErrOrStderr(), deprecatedUseWarning); err != nil {
-				return err
-			}
 			return runNodeUse(cmd, opts, args, global)
 		},
 	}

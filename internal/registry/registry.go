@@ -61,15 +61,19 @@ func (d Dist) EffectiveIntegrity() string {
 
 // VersionMeta describes a single published version of an npm package.
 type VersionMeta struct {
-	Name         string            `json:"name"`
-	Version      string            `json:"version"`
-	Dependencies map[string]string `json:"dependencies,omitempty"`
-	Dist         Dist              `json:"dist"`
-	Bin          map[string]string `json:"-"`
+	Name                 string            `json:"name"`
+	Version              string            `json:"version"`
+	Dependencies         map[string]string `json:"dependencies,omitempty"`
+	OptionalDependencies map[string]string `json:"optionalDependencies,omitempty"`
+	OS                   []string          `json:"os,omitempty"`
+	CPU                  []string          `json:"cpu,omitempty"`
+	Libc                 []string          `json:"libc,omitempty"`
+	Dist                 Dist              `json:"dist"`
+	Bin                  map[string]string `json:"-"`
 }
 
 // UnmarshalJSON decodes a VersionMeta object, normalizing the polymorphic npm
-// "bin" field (string, object, null, empty string, or empty array) into Bin.
+// "bin", "dependencies", "optionalDependencies", "os", "cpu", and "libc" fields.
 func (v *VersionMeta) UnmarshalJSON(data []byte) error {
 	trimmed := bytes.TrimSpace(data)
 	if bytes.Equal(trimmed, []byte("null")) {
@@ -77,11 +81,15 @@ func (v *VersionMeta) UnmarshalJSON(data []byte) error {
 	}
 
 	var raw struct {
-		Name         string          `json:"name"`
-		Version      string          `json:"version"`
-		Dependencies json.RawMessage `json:"dependencies"`
-		Dist         Dist            `json:"dist"`
-		Bin          json.RawMessage `json:"bin"`
+		Name                 string          `json:"name"`
+		Version              string          `json:"version"`
+		Dependencies         json.RawMessage `json:"dependencies"`
+		OptionalDependencies json.RawMessage `json:"optionalDependencies"`
+		OS                   json.RawMessage `json:"os"`
+		CPU                  json.RawMessage `json:"cpu"`
+		Libc                 json.RawMessage `json:"libc"`
+		Dist                 Dist            `json:"dist"`
+		Bin                  json.RawMessage `json:"bin"`
 	}
 	if err := json.Unmarshal(trimmed, &raw); err != nil {
 		return err
@@ -92,19 +100,84 @@ func (v *VersionMeta) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
+	optDeps, err := parseDependencies(raw.OptionalDependencies)
+	if err != nil {
+		return err
+	}
+
+	osList, err := parseStringOrSlice(raw.OS)
+	if err != nil {
+		return fmt.Errorf("unmarshal os: %w", err)
+	}
+
+	cpuList, err := parseStringOrSlice(raw.CPU)
+	if err != nil {
+		return fmt.Errorf("unmarshal cpu: %w", err)
+	}
+
+	libcList, err := parseStringOrSlice(raw.Libc)
+	if err != nil {
+		return fmt.Errorf("unmarshal libc: %w", err)
+	}
+
 	binMap, err := parseBin(raw.Bin, raw.Name)
 	if err != nil {
 		return err
 	}
 
 	*v = VersionMeta{
-		Name:         raw.Name,
-		Version:      raw.Version,
-		Dependencies: deps,
-		Dist:         raw.Dist,
-		Bin:          binMap,
+		Name:                 raw.Name,
+		Version:              raw.Version,
+		Dependencies:         deps,
+		OptionalDependencies: optDeps,
+		OS:                   osList,
+		CPU:                  cpuList,
+		Libc:                 libcList,
+		Dist:                 raw.Dist,
+		Bin:                  binMap,
 	}
 	return nil
+}
+
+func parseStringOrSlice(raw json.RawMessage) ([]string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return nil, err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return nil, nil
+		}
+		return []string{s}, nil
+
+	case '[':
+		var arr []string
+		if err := json.Unmarshal(trimmed, &arr); err != nil {
+			return nil, err
+		}
+		out := make([]string, 0, len(arr))
+		for _, item := range arr {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			out = append(out, item)
+		}
+		if len(out) == 0 {
+			return nil, nil
+		}
+		return out, nil
+
+	default:
+		return nil, fmt.Errorf("expected string or array of strings, got %s", string(trimmed))
+	}
 }
 
 func parseDependencies(raw json.RawMessage) (map[string]string, error) {
@@ -448,6 +521,97 @@ func (c *Client) FetchPackageMeta(ctx context.Context, pkgName string) (*Package
 	}
 }
 
+// FetchVersionMeta retrieves the manifest for a specific published version of
+// pkgName from the npm registry. Because published version manifests are
+// immutable, valid cached files under <CacheDir>/versions/ are returned
+// directly without making a network request.
+func (c *Client) FetchVersionMeta(ctx context.Context, pkgName, version string) (*VersionMeta, error) {
+	if c == nil {
+		return nil, errors.New("registry client is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	if strings.ContainsAny(pkgName, "\x00\r\n") {
+		return nil, fmt.Errorf("invalid package name %q", pkgName)
+	}
+	name := strings.TrimSpace(pkgName)
+	if name == "" {
+		return nil, errors.New("package name must not be empty")
+	}
+	encodedName := config.EncodePackageName(name)
+	if encodedName == "." || encodedName == ".." || strings.ContainsAny(encodedName, `/\`) {
+		return nil, fmt.Errorf("invalid package name %q", pkgName)
+	}
+
+	if strings.ContainsAny(version, "\x00\r\n") {
+		return nil, fmt.Errorf("invalid package version %q", version)
+	}
+	ver := strings.TrimSpace(version)
+	if ver == "" {
+		return nil, errors.New("package version must not be empty")
+	}
+	if ver == "." || strings.Contains(ver, "..") || strings.ContainsAny(ver, `/\`) {
+		return nil, fmt.Errorf("invalid package version %q", version)
+	}
+
+	unlock := c.lockPackage("version:" + encodedName + "@" + ver)
+	defer unlock()
+
+	var cachePath string
+	if cacheDir := strings.TrimSpace(c.CacheDir); cacheDir != "" {
+		cachePath = filepath.Join(cacheDir, "versions", fmt.Sprintf("%s@%s.json", encodedName, ver))
+		if vm, err := readCachedVersionMeta(cachePath, name, ver); err == nil {
+			return vm, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			_ = os.Remove(cachePath)
+		}
+	}
+
+	endpoint := c.registryURL() + "/" + EncodeRegistryPath(name) + "/" + url.PathEscape(ver)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create request for %s: %w", endpoint, err)
+	}
+	req.Header.Set("Accept", AbbreviatedAcceptHeader)
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch version metadata for %q@%s (%s): %w", name, ver, endpoint, err)
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("read version metadata for %q@%s (%s): %w", name, ver, endpoint, err)
+		}
+		if int64(len(body)) > maxMetadataBytes {
+			return nil, fmt.Errorf("version metadata for %q@%s (%s) exceeds limit of %d bytes", name, ver, endpoint, maxMetadataBytes)
+		}
+
+		vm, err := parseVersionMeta(body, name, ver)
+		if err != nil {
+			return nil, fmt.Errorf("parse version metadata for %q@%s (%s): %w", name, ver, endpoint, err)
+		}
+
+		if cachePath != "" {
+			_ = writeFileAtomic(cachePath, body, 0o644)
+		}
+		return vm, nil
+
+	case http.StatusNotFound:
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil, fmt.Errorf("fetch version metadata for %q@%s (%s): %w", name, ver, endpoint, ErrPackageNotFound)
+
+	default:
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil, fmt.Errorf("fetch version metadata for %q@%s (%s): unexpected HTTP status %s", name, ver, endpoint, resp.Status)
+	}
+}
+
 // DownloadTarball streams a package tarball from tarballURL into destPath.
 // HTTP 200 is required; on error any partial destination file is closed and removed.
 func (c *Client) DownloadTarball(ctx context.Context, tarballURL, destPath string) error {
@@ -510,6 +674,54 @@ func readCachedPackageMeta(cachePath, fallbackName string) (*PackageMeta, error)
 		return nil, err
 	}
 	return parsePackageMeta(data, fallbackName)
+}
+
+func readCachedVersionMeta(cachePath, fallbackName, fallbackVersion string) (*VersionMeta, error) {
+	data, err := os.ReadFile(cachePath)
+	if err != nil {
+		return nil, err
+	}
+	return parseVersionMeta(data, fallbackName, fallbackVersion)
+}
+
+func parseVersionMeta(data []byte, fallbackName, fallbackVersion string) (*VersionMeta, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, errors.New("expected JSON object")
+	}
+
+	var vm VersionMeta
+	if err := json.Unmarshal(trimmed, &vm); err != nil {
+		return nil, err
+	}
+	normalizeVersionMeta(&vm, fallbackName, fallbackVersion)
+	return &vm, nil
+}
+
+func normalizeVersionMeta(vm *VersionMeta, fallbackName, fallbackVersion string) {
+	if vm == nil {
+		return
+	}
+	if strings.TrimSpace(vm.Name) == "" {
+		if name := strings.TrimSpace(fallbackName); name != "" {
+			vm.Name = name
+		}
+	}
+	if strings.TrimSpace(vm.Version) == "" {
+		if ver := strings.TrimSpace(fallbackVersion); ver != "" {
+			vm.Version = ver
+		}
+	}
+	if len(vm.Bin) == 1 {
+		if target, ok := vm.Bin[""]; ok {
+			binName := DefaultBinName(vm.Name)
+			if binName != "" && target != "" {
+				vm.Bin = map[string]string{binName: target}
+			} else {
+				vm.Bin = nil
+			}
+		}
+	}
 }
 
 func parsePackageMeta(data []byte, fallbackName string) (*PackageMeta, error) {

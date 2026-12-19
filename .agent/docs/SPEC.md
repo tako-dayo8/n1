@@ -126,7 +126,7 @@
 | `n1 node list` (`n1 node ls`) `[--installed] [--lts] [--all]` | セクション分割表示（`Installed:` / `Available (latest per major):`）。`Installed:` にローカル導入済み一覧とアクティブ表示（`* v<ver> (active: <source>)`）および LTS 名を表示し、`Available:` に未導入のダウンロード可能版（デフォルトは v18 以降の各メジャー最新**安定版**、プレリリース除外・重複除外）を表示する。`--installed` でローカルのみ、`--lts` で LTS のみ、`--all` でプレリリースや過去の全パッチ版まで表示。オフライン時はローカル分を表示しつつオフライン注記を出す。 |
 | `n1 setup [--no-modify-path]` | `~/.n1` の必要ディレクトリを作成し、`~/.n1/bin/` にシム（`node`, `n1x`、Step 3）を配置する。ユーザーのシェル（`bash` / `zsh` / `fish` / POSIX `.profile`、Windows はユーザー環境変数 `Path`）へ `~/.n1/bin` の PATH 設定を冪等に自動追記する（`--no-modify-path` 指定時は手動案内のみ表示）。 |
 
-> **移行互換性（非推奨エイリアス）**: 旧トップレベルコマンド `n1 use <version> [-g|--global]` は `n1 node use` への非推奨エイリアスとして維持し、実行時に `stderr` へ非推奨警告を出力して委譲する（Phase 2 で完全廃止予定）。
+> **移行互換性（非推奨エイリアス・Phase 2 で廃止済み）**: Phase 1 では旧トップレベルコマンド `n1 use <version> [-g|--global]` を `n1 node use` への非推奨エイリアスとして維持し、実行時に `stderr` へ非推奨警告を出力して委譲していた（Phase 2 で完全廃止済み。詳細は [SPEC_PHASE2.md](./SPEC_PHASE2.md) を参照）。
 
 ---
 
@@ -157,7 +157,7 @@
 - 循環依存（A → B → A）で無限ループしないよう、解決済みノードの訪問管理を行う。
 - **MVP 互換ライン（確定）**:
   - `bin` フィールドの展開・実行可能リンク生成は **MVP 必須**。
-  - `optionalDependencies`（`os`/`cpu`/`libc` フィルタ含む）および `peerDependencies` の自動解決は **Phase 2（MVP スコープ外）**。
+  - `optionalDependencies`（`os`/`cpu`/`libc` フィルタ含む）の解決は **Phase 2 追加仕様として対応**（[SPEC_PHASE2.md §6](./SPEC_PHASE2.md)。MVP では未対応で `tsx` / `esbuild` 等が動作しなかったため）。`peerDependencies` の自動解決は引き続き **Phase 3 以降（MVP スコープ外）**。
 
 #### `node_modules` 配置（Linker）と `.bin` 生成
 
@@ -264,7 +264,7 @@ tsserver = "bin/tsserver"
 
 1. **Monorepo / Workspaces 対応**（`package.json` の `workspaces` フィールド）
 2. **ライフサイクルスクリプトの自動実行**（`preinstall`, `install`, `postinstall`, `prepare` 等）および `n1 run` の `pre<script>` / `post<script>` 自動フック
-3. **`optionalDependencies`（`os`/`cpu`/`libc` フィルタ含む）および `peerDependencies` の自動解決**（Phase 2 で対応）
+3. **`optionalDependencies`（`os`/`cpu`/`libc` フィルタ含む）および `peerDependencies` の自動解決**（`optionalDependencies` は Phase 2 追加仕様 [SPEC_PHASE2.md §6](./SPEC_PHASE2.md) で対応、`peerDependencies` は Phase 3 以降）
 4. **他ツールロックファイル互換**（`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock` の読み込み・書き出し）
 5. **プライベートレジストリ認証**（`.npmrc` パース、認証トークン処理）
 6. **`npx` / `npm` / `corepack` の透過シム**（透過シムは `node` のみ、即実行は `n1x`）
@@ -316,7 +316,7 @@ tsserver = "bin/tsserver"
   - `${N1_NODE_MIRROR}/index.json` 取得・キャッシュ、`SHASUMS256.txt` 検証、`.tar.gz` / `.zip` の Zip Slip 防御付きアトミック展開
   - バージョン解決（厳密・部分指定・`lts`/`latest`・SemVer レンジ）
   - 優先順位付き自動検出（`.node-version` → `.nvmrc` → `package.json engines.node` → `~/.n1/default-version` → 最新 LTS）
-  - `n1 node use <ver>`（`-g` 対応）および `n1 node list`（移行用の非推奨エイリアス `n1 use` を含む）
+  - `n1 node use <ver>`（`-g` 対応）および `n1 node list`（Phase 1 移行用の非推奨エイリアス `n1 use` を含む。Phase 2 で廃止済み）
 - **完了条件 (DoD)**:
   - ローカル HTTP モックサーバー（`N1_NODE_MIRROR`）を用いたテストで、ダウンロード・SHA256 検証失敗時の拒否・アトミック展開・優先順位検出・`use`/`list` が全件パスする。
 

@@ -20,7 +20,7 @@ const (
 	LockfileName = "n1.lock"
 
 	// CurrentVersion is the current supported schema version of n1.lock.
-	CurrentVersion = 1
+	CurrentVersion = 2
 )
 
 var (
@@ -31,22 +31,49 @@ var (
 	ErrUnsupportedVersion = errors.New("unsupported lockfile version")
 )
 
+// VersionError reports that a lockfile declared an unsupported schema version.
+// It wraps ErrUnsupportedVersion so callers can match with errors.Is and
+// inspect Got and Want with errors.As.
+type VersionError struct {
+	Got  int
+	Want int
+}
+
+// Error implements the error interface.
+func (e *VersionError) Error() string {
+	if e == nil {
+		return ErrUnsupportedVersion.Error()
+	}
+	return fmt.Sprintf("%s: got %d, want %d", ErrUnsupportedVersion.Error(), e.Got, e.Want)
+}
+
+// Unwrap returns ErrUnsupportedVersion so errors.Is(err, ErrUnsupportedVersion) matches.
+func (e *VersionError) Unwrap() error {
+	return ErrUnsupportedVersion
+}
+
 // Root records the root project's declared dependency snapshot and direct resolutions.
 type Root struct {
-	Name            string            `toml:"name,omitempty"`
-	Dependencies    map[string]string `toml:"dependencies,omitempty"`
-	DevDependencies map[string]string `toml:"dev_dependencies,omitempty"`
-	Resolved        map[string]string `toml:"resolved,omitempty"`
+	Name                 string            `toml:"name,omitempty"`
+	Dependencies         map[string]string `toml:"dependencies,omitempty"`
+	DevDependencies      map[string]string `toml:"dev_dependencies,omitempty"`
+	OptionalDependencies map[string]string `toml:"optional_dependencies,omitempty"`
+	Resolved             map[string]string `toml:"resolved,omitempty"`
 }
 
 // Package represents a single resolved package node in the logical dependency graph.
 type Package struct {
-	Name         string            `toml:"name"`
-	Version      string            `toml:"version"`
-	Resolved     string            `toml:"resolved"`
-	Integrity    string            `toml:"integrity,omitempty"`
-	Bin          map[string]string `toml:"bin,omitempty"`
-	Dependencies map[string]string `toml:"dependencies,omitempty"`
+	Name                 string            `toml:"name"`
+	Version              string            `toml:"version"`
+	Resolved             string            `toml:"resolved"`
+	Integrity            string            `toml:"integrity,omitempty"`
+	Optional             bool              `toml:"optional,omitempty"`
+	OS                   []string          `toml:"os,omitempty"`
+	CPU                  []string          `toml:"cpu,omitempty"`
+	Libc                 []string          `toml:"libc,omitempty"`
+	Bin                  map[string]string `toml:"bin,omitempty"`
+	Dependencies         map[string]string `toml:"dependencies,omitempty"`
+	OptionalDependencies map[string]string `toml:"optional_dependencies,omitempty"`
 }
 
 // Lockfile is the layout-independent logical dependency graph stored in n1.lock.
@@ -72,6 +99,7 @@ func (l *Lockfile) Normalize() {
 
 	l.Root.Dependencies = nilIfEmpty(l.Root.Dependencies)
 	l.Root.DevDependencies = nilIfEmpty(l.Root.DevDependencies)
+	l.Root.OptionalDependencies = nilIfEmpty(l.Root.OptionalDependencies)
 	l.Root.Resolved = nilIfEmpty(l.Root.Resolved)
 
 	if len(l.Packages) == 0 {
@@ -80,8 +108,12 @@ func (l *Lockfile) Normalize() {
 	}
 
 	for i := range l.Packages {
+		l.Packages[i].OS = normalizeStringSlice(l.Packages[i].OS)
+		l.Packages[i].CPU = normalizeStringSlice(l.Packages[i].CPU)
+		l.Packages[i].Libc = normalizeStringSlice(l.Packages[i].Libc)
 		l.Packages[i].Bin = nilIfEmpty(l.Packages[i].Bin)
 		l.Packages[i].Dependencies = nilIfEmpty(l.Packages[i].Dependencies)
+		l.Packages[i].OptionalDependencies = nilIfEmpty(l.Packages[i].OptionalDependencies)
 	}
 
 	slices.SortStableFunc(l.Packages, comparePackages)
@@ -101,7 +133,8 @@ func (l *Lockfile) PackageMap() map[string]Package {
 }
 
 // MatchesManifest reports whether l is a valid, complete CurrentVersion lockfile
-// matching the declared dependencies and devDependencies of pkg.
+// matching the declared dependencies, devDependencies, and optionalDependencies
+// of pkg.
 func (l *Lockfile) MatchesManifest(pkg *project.PackageJSON) bool {
 	if l == nil || pkg == nil || l.LockfileVersion != CurrentVersion {
 		return false
@@ -112,10 +145,16 @@ func (l *Lockfile) MatchesManifest(pkg *project.PackageJSON) bool {
 	if !equalStringMaps(l.Root.DevDependencies, pkg.DevDependencies) {
 		return false
 	}
+	if !equalStringMaps(l.Root.OptionalDependencies, pkg.OptionalDependencies) {
+		return false
+	}
 
 	pkgMap := l.PackageMap()
 
 	for name := range pkg.Dependencies {
+		if _, isOpt := pkg.OptionalDependencies[name]; isOpt {
+			continue
+		}
 		ver, ok := l.Root.Resolved[name]
 		if !ok || ver == "" {
 			return false
@@ -125,8 +164,23 @@ func (l *Lockfile) MatchesManifest(pkg *project.PackageJSON) bool {
 		}
 	}
 	for name := range pkg.DevDependencies {
+		if _, isOpt := pkg.OptionalDependencies[name]; isOpt {
+			continue
+		}
 		ver, ok := l.Root.Resolved[name]
 		if !ok || ver == "" {
+			return false
+		}
+		if _, ok := pkgMap[PackageKey(name, ver)]; !ok {
+			return false
+		}
+	}
+	for name := range pkg.OptionalDependencies {
+		ver, ok := l.Root.Resolved[name]
+		if !ok {
+			continue
+		}
+		if ver == "" {
 			return false
 		}
 		if _, ok := pkgMap[PackageKey(name, ver)]; !ok {
@@ -136,7 +190,8 @@ func (l *Lockfile) MatchesManifest(pkg *project.PackageJSON) bool {
 	for name := range l.Root.Resolved {
 		_, inDeps := pkg.Dependencies[name]
 		_, inDevDeps := pkg.DevDependencies[name]
-		if !inDeps && !inDevDeps {
+		_, inOptDeps := pkg.OptionalDependencies[name]
+		if !inDeps && !inDevDeps && !inOptDeps {
 			return false
 		}
 	}
@@ -147,6 +202,14 @@ func (l *Lockfile) MatchesManifest(pkg *project.PackageJSON) bool {
 				return false
 			}
 			if _, ok := pkgMap[PackageKey(depName, depVer)]; !ok {
+				return false
+			}
+		}
+		for optName, optVer := range p.OptionalDependencies {
+			if optVer == "" {
+				return false
+			}
+			if _, ok := pkgMap[PackageKey(optName, optVer)]; !ok {
 				return false
 			}
 		}
@@ -182,7 +245,7 @@ func Unmarshal(data []byte) (*Lockfile, error) {
 		return nil, fmt.Errorf("parse %s: %w", LockfileName, err)
 	}
 	if lf.LockfileVersion != CurrentVersion {
-		return nil, fmt.Errorf("%w: got %d, want %d", ErrUnsupportedVersion, lf.LockfileVersion, CurrentVersion)
+		return nil, &VersionError{Got: lf.LockfileVersion, Want: CurrentVersion}
 	}
 	return &lf, nil
 }
@@ -254,26 +317,59 @@ func cloneLockfile(l *Lockfile) *Lockfile {
 	cp := &Lockfile{
 		LockfileVersion: l.LockfileVersion,
 		Root: Root{
-			Name:            l.Root.Name,
-			Dependencies:    cloneStringMap(l.Root.Dependencies),
-			DevDependencies: cloneStringMap(l.Root.DevDependencies),
-			Resolved:        cloneStringMap(l.Root.Resolved),
+			Name:                 l.Root.Name,
+			Dependencies:         cloneStringMap(l.Root.Dependencies),
+			DevDependencies:      cloneStringMap(l.Root.DevDependencies),
+			OptionalDependencies: cloneStringMap(l.Root.OptionalDependencies),
+			Resolved:             cloneStringMap(l.Root.Resolved),
 		},
 	}
 	if len(l.Packages) > 0 {
 		cp.Packages = make([]Package, len(l.Packages))
 		for i, p := range l.Packages {
 			cp.Packages[i] = Package{
-				Name:         p.Name,
-				Version:      p.Version,
-				Resolved:     p.Resolved,
-				Integrity:    p.Integrity,
-				Bin:          cloneStringMap(p.Bin),
-				Dependencies: cloneStringMap(p.Dependencies),
+				Name:                 p.Name,
+				Version:              p.Version,
+				Resolved:             p.Resolved,
+				Integrity:            p.Integrity,
+				Optional:             p.Optional,
+				OS:                   cloneStringSlice(p.OS),
+				CPU:                  cloneStringSlice(p.CPU),
+				Libc:                 cloneStringSlice(p.Libc),
+				Bin:                  cloneStringMap(p.Bin),
+				Dependencies:         cloneStringMap(p.Dependencies),
+				OptionalDependencies: cloneStringMap(p.OptionalDependencies),
 			}
 		}
 	}
 	return cp
+}
+
+func cloneStringSlice(s []string) []string {
+	if len(s) == 0 {
+		return nil
+	}
+	return slices.Clone(s)
+}
+
+func normalizeStringSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	return out
 }
 
 func cloneStringMap(m map[string]string) map[string]string {

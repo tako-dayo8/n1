@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -30,17 +31,188 @@ type Engines struct {
 	Node string `json:"node,omitempty"`
 }
 
-// PackageJSON represents the fields of package.json managed by n1.
+// PackageJSON represents the fields of package.json managed by n1, preserving
+// any unknown top-level keys verbatim in Extra across read/write round-trips.
 type PackageJSON struct {
-	Name            string            `json:"name,omitempty"`
-	Version         string            `json:"version,omitempty"`
-	Description     string            `json:"description,omitempty"`
-	Private         bool              `json:"private,omitempty"`
-	Scripts         map[string]string `json:"scripts,omitempty"`
-	Dependencies    map[string]string `json:"dependencies,omitempty"`
-	DevDependencies map[string]string `json:"devDependencies,omitempty"`
-	Engines         *Engines          `json:"engines,omitempty"`
-	Bin             any               `json:"bin,omitempty"`
+	Name                 string                     `json:"name,omitempty"`
+	Version              string                     `json:"version,omitempty"`
+	Description          string                     `json:"description,omitempty"`
+	Private              bool                       `json:"private,omitempty"`
+	Scripts              map[string]string          `json:"scripts,omitempty"`
+	Dependencies         map[string]string          `json:"dependencies,omitempty"`
+	DevDependencies      map[string]string          `json:"devDependencies,omitempty"`
+	OptionalDependencies map[string]string          `json:"optionalDependencies,omitempty"`
+	Engines              *Engines                   `json:"engines,omitempty"`
+	Bin                  any                        `json:"bin,omitempty"`
+	Extra                map[string]json.RawMessage `json:"-"`
+}
+
+type knownPackageJSON struct {
+	Name                 string            `json:"name,omitempty"`
+	Version              string            `json:"version,omitempty"`
+	Description          string            `json:"description,omitempty"`
+	Private              bool              `json:"private,omitempty"`
+	Scripts              map[string]string `json:"scripts,omitempty"`
+	Dependencies         map[string]string `json:"dependencies,omitempty"`
+	DevDependencies      map[string]string `json:"devDependencies,omitempty"`
+	OptionalDependencies map[string]string `json:"optionalDependencies,omitempty"`
+	Engines              *Engines          `json:"engines,omitempty"`
+	Bin                  any               `json:"bin,omitempty"`
+}
+
+func isKnownPackageJSONKey(key string) bool {
+	switch key {
+	case "name", "version", "description", "private", "scripts",
+		"dependencies", "devDependencies", "optionalDependencies",
+		"engines", "bin":
+		return true
+	default:
+		return false
+	}
+}
+
+// UnmarshalJSON decodes a package.json object into PackageJSON, populating known
+// fields and storing all unknown top-level keys verbatim in Extra.
+func (p *PackageJSON) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("expected JSON object")
+	}
+
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawMap); err != nil {
+		return err
+	}
+
+	var parsed PackageJSON
+	for key, val := range rawMap {
+		switch key {
+		case "name":
+			if err := json.Unmarshal(val, &parsed.Name); err != nil {
+				return fmt.Errorf("unmarshal name: %w", err)
+			}
+		case "version":
+			if err := json.Unmarshal(val, &parsed.Version); err != nil {
+				return fmt.Errorf("unmarshal version: %w", err)
+			}
+		case "description":
+			if err := json.Unmarshal(val, &parsed.Description); err != nil {
+				return fmt.Errorf("unmarshal description: %w", err)
+			}
+		case "private":
+			if err := json.Unmarshal(val, &parsed.Private); err != nil {
+				return fmt.Errorf("unmarshal private: %w", err)
+			}
+		case "scripts":
+			if err := json.Unmarshal(val, &parsed.Scripts); err != nil {
+				return fmt.Errorf("unmarshal scripts: %w", err)
+			}
+		case "dependencies":
+			if err := json.Unmarshal(val, &parsed.Dependencies); err != nil {
+				return fmt.Errorf("unmarshal dependencies: %w", err)
+			}
+		case "devDependencies":
+			if err := json.Unmarshal(val, &parsed.DevDependencies); err != nil {
+				return fmt.Errorf("unmarshal devDependencies: %w", err)
+			}
+		case "optionalDependencies":
+			if err := json.Unmarshal(val, &parsed.OptionalDependencies); err != nil {
+				return fmt.Errorf("unmarshal optionalDependencies: %w", err)
+			}
+		case "engines":
+			if err := json.Unmarshal(val, &parsed.Engines); err != nil {
+				return fmt.Errorf("unmarshal engines: %w", err)
+			}
+		case "bin":
+			if err := json.Unmarshal(val, &parsed.Bin); err != nil {
+				return fmt.Errorf("unmarshal bin: %w", err)
+			}
+		default:
+			if parsed.Extra == nil {
+				parsed.Extra = make(map[string]json.RawMessage)
+			}
+			parsed.Extra[key] = bytes.Clone(val)
+		}
+	}
+
+	*p = parsed
+	return nil
+}
+
+// MarshalJSON encodes PackageJSON with known fields first in their canonical
+// order, followed by any non-colliding Extra keys sorted alphabetically.
+func (p PackageJSON) MarshalJSON() ([]byte, error) {
+	known := knownPackageJSON{
+		Name:                 p.Name,
+		Version:              p.Version,
+		Description:          p.Description,
+		Private:              p.Private,
+		Scripts:              p.Scripts,
+		Dependencies:         p.Dependencies,
+		DevDependencies:      p.DevDependencies,
+		OptionalDependencies: p.OptionalDependencies,
+		Engines:              p.Engines,
+		Bin:                  p.Bin,
+	}
+
+	knownBytes, err := marshalNoEscapeHTML(known)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(p.Extra) == 0 {
+		return knownBytes, nil
+	}
+
+	extraKeys := make([]string, 0, len(p.Extra))
+	for k := range p.Extra {
+		if isKnownPackageJSONKey(k) {
+			continue
+		}
+		extraKeys = append(extraKeys, k)
+	}
+	if len(extraKeys) == 0 {
+		return knownBytes, nil
+	}
+	sort.Strings(extraKeys)
+
+	var out bytes.Buffer
+	out.Grow(len(knownBytes) + len(extraKeys)*32)
+	out.Write(knownBytes[:len(knownBytes)-1])
+	hasFields := len(knownBytes) > 2
+
+	for _, k := range extraKeys {
+		if hasFields {
+			out.WriteByte(',')
+		}
+		keyBytes, err := marshalNoEscapeHTML(k)
+		if err != nil {
+			return nil, fmt.Errorf("marshal extra key %q: %w", k, err)
+		}
+		out.Write(keyBytes)
+		out.WriteByte(':')
+
+		rawVal := bytes.TrimSpace(p.Extra[k])
+		if len(rawVal) == 0 {
+			out.WriteString("null")
+		} else if err := json.Compact(&out, rawVal); err != nil {
+			return nil, fmt.Errorf("invalid JSON in extra field %q: %w", k, err)
+		}
+		hasFields = true
+	}
+
+	out.WriteByte('}')
+	return out.Bytes(), nil
+}
+
+func marshalNoEscapeHTML(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 // FindRoot walks upward from startDir (or the current working directory if empty)

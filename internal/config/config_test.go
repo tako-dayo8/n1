@@ -16,6 +16,9 @@ func TestConstants(t *testing.T) {
 	if config.DefaultRegistry != "https://registry.npmjs.org" {
 		t.Errorf("DefaultRegistry = %q, want %q", config.DefaultRegistry, "https://registry.npmjs.org")
 	}
+	if config.DefaultReleaseBaseURL != "https://github.com/tako-dayo8/n1/releases" {
+		t.Errorf("DefaultReleaseBaseURL = %q, want %q", config.DefaultReleaseBaseURL, "https://github.com/tako-dayo8/n1/releases")
+	}
 	if config.EnvHome != "N1_HOME" {
 		t.Errorf("EnvHome = %q, want %q", config.EnvHome, "N1_HOME")
 	}
@@ -25,12 +28,19 @@ func TestConstants(t *testing.T) {
 	if config.EnvRegistry != "N1_REGISTRY" {
 		t.Errorf("EnvRegistry = %q, want %q", config.EnvRegistry, "N1_REGISTRY")
 	}
+	if config.EnvReleaseBaseURL != "N1_RELEASE_BASE_URL" {
+		t.Errorf("EnvReleaseBaseURL = %q, want %q", config.EnvReleaseBaseURL, "N1_RELEASE_BASE_URL")
+	}
 }
 
 func TestLoadDefaults(t *testing.T) {
 	t.Setenv(config.EnvHome, "")
 	t.Setenv(config.EnvNodeMirror, "")
 	t.Setenv(config.EnvRegistry, "")
+	t.Setenv(config.EnvReleaseBaseURL, "")
+	if err := os.Unsetenv(config.EnvReleaseBaseURL); err != nil {
+		t.Fatalf("os.Unsetenv(%q) failed: %v", config.EnvReleaseBaseURL, err)
+	}
 
 	userHome, err := os.UserHomeDir()
 	if err != nil {
@@ -57,12 +67,16 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Registry != config.DefaultRegistry {
 		t.Errorf("Registry = %q, want %q", cfg.Registry, config.DefaultRegistry)
 	}
+	if cfg.ReleaseBaseURL != config.DefaultReleaseBaseURL {
+		t.Errorf("ReleaseBaseURL = %q, want %q", cfg.ReleaseBaseURL, config.DefaultReleaseBaseURL)
+	}
 }
 
 func TestLoadWhitespaceOnlyFallsBackToDefaults(t *testing.T) {
 	t.Setenv(config.EnvHome, "   \t\n  ")
 	t.Setenv(config.EnvNodeMirror, "  \t ")
 	t.Setenv(config.EnvRegistry, "\n   ")
+	t.Setenv(config.EnvReleaseBaseURL, " \t\n ")
 
 	userHome, err := os.UserHomeDir()
 	if err != nil {
@@ -83,6 +97,9 @@ func TestLoadWhitespaceOnlyFallsBackToDefaults(t *testing.T) {
 	if cfg.Registry != config.DefaultRegistry {
 		t.Errorf("Registry = %q, want %q", cfg.Registry, config.DefaultRegistry)
 	}
+	if cfg.ReleaseBaseURL != config.DefaultReleaseBaseURL {
+		t.Errorf("ReleaseBaseURL = %q, want %q", cfg.ReleaseBaseURL, config.DefaultReleaseBaseURL)
+	}
 }
 
 func TestLoadCustomOverrides(t *testing.T) {
@@ -94,6 +111,7 @@ func TestLoadCustomOverrides(t *testing.T) {
 		t.Setenv(config.EnvHome, rawHome)
 		t.Setenv(config.EnvNodeMirror, "")
 		t.Setenv(config.EnvRegistry, "")
+		t.Setenv(config.EnvReleaseBaseURL, "")
 
 		cfg, err := config.Load()
 		if err != nil {
@@ -119,6 +137,7 @@ func TestLoadCustomOverrides(t *testing.T) {
 		t.Setenv(config.EnvHome, filepath.Join(".", "nested", "..", "my-n1"))
 		t.Setenv(config.EnvNodeMirror, "")
 		t.Setenv(config.EnvRegistry, "")
+		t.Setenv(config.EnvReleaseBaseURL, "")
 
 		cfg, err := config.Load()
 		if err != nil {
@@ -170,6 +189,7 @@ func TestLoadCustomOverrides(t *testing.T) {
 				t.Setenv(config.EnvHome, t.TempDir())
 				t.Setenv(config.EnvNodeMirror, tc.mirrorEnv)
 				t.Setenv(config.EnvRegistry, tc.registryEnv)
+				t.Setenv(config.EnvReleaseBaseURL, "")
 
 				cfg, err := config.Load()
 				if err != nil {
@@ -184,14 +204,82 @@ func TestLoadCustomOverrides(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("release base URL override and trailing slashes trimmed", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			unset   bool
+			envVal  string
+			wantURL string
+		}{
+			{
+				name:    "unset falls back to default",
+				unset:   true,
+				wantURL: config.DefaultReleaseBaseURL,
+			},
+			{
+				name:    "empty string falls back to default",
+				envVal:  "",
+				wantURL: config.DefaultReleaseBaseURL,
+			},
+			{
+				name:    "whitespace only falls back to default",
+				envVal:  "  \t\n ",
+				wantURL: config.DefaultReleaseBaseURL,
+			},
+			{
+				name:    "no trailing slash",
+				envVal:  "https://releases.example.com/n1",
+				wantURL: "https://releases.example.com/n1",
+			},
+			{
+				name:    "single trailing slash",
+				envVal:  "https://releases.example.com/n1/",
+				wantURL: "https://releases.example.com/n1",
+			},
+			{
+				name:    "multiple trailing slashes",
+				envVal:  "http://127.0.0.1:8080/releases///",
+				wantURL: "http://127.0.0.1:8080/releases",
+			},
+			{
+				name:    "surrounding whitespace and trailing slashes",
+				envVal:  "  https://releases.example.com/n1//  ",
+				wantURL: "https://releases.example.com/n1",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv(config.EnvHome, t.TempDir())
+				t.Setenv(config.EnvNodeMirror, "")
+				t.Setenv(config.EnvRegistry, "")
+				t.Setenv(config.EnvReleaseBaseURL, tc.envVal)
+				if tc.unset {
+					if err := os.Unsetenv(config.EnvReleaseBaseURL); err != nil {
+						t.Fatalf("os.Unsetenv(%q) failed: %v", config.EnvReleaseBaseURL, err)
+					}
+				}
+
+				cfg, err := config.Load()
+				if err != nil {
+					t.Fatalf("Load() unexpected error: %v", err)
+				}
+				if cfg.ReleaseBaseURL != tc.wantURL {
+					t.Errorf("ReleaseBaseURL = %q, want %q", cfg.ReleaseBaseURL, tc.wantURL)
+				}
+			})
+		}
+	})
 }
 
 func TestPathMethods(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "n1-home")
 	cfg := &config.Config{
-		Home:       home,
-		NodeMirror: config.DefaultNodeMirror,
-		Registry:   config.DefaultRegistry,
+		Home:           home,
+		NodeMirror:     config.DefaultNodeMirror,
+		Registry:       config.DefaultRegistry,
+		ReleaseBaseURL: config.DefaultReleaseBaseURL,
 	}
 
 	cases := []struct {
@@ -206,6 +294,9 @@ func TestPathMethods(t *testing.T) {
 		{"StoreDir", cfg.StoreDir(), filepath.Join(home, "cache", "store")},
 		{"XCacheDir", cfg.XCacheDir(), filepath.Join(home, "cache", "x")},
 		{"TmpDir", cfg.TmpDir(), filepath.Join(home, "tmp")},
+		{"GlobalDir", cfg.GlobalDir(), filepath.Join(home, "global")},
+		{"GlobalPackagesDir", cfg.GlobalPackagesDir(), filepath.Join(home, "global", "packages")},
+		{"GlobalManifestFile", cfg.GlobalManifestFile(), filepath.Join(home, "global", "packages.toml")},
 		{"DefaultVersionFile", cfg.DefaultVersionFile(), filepath.Join(home, "default-version")},
 		{"NodeIndexCacheFile", cfg.NodeIndexCacheFile(), filepath.Join(home, "cache", "node-index.json")},
 	}
@@ -237,6 +328,8 @@ func TestEnsureDirs(t *testing.T) {
 			cfg.StoreDir(),
 			cfg.XCacheDir(),
 			cfg.TmpDir(),
+			cfg.GlobalDir(),
+			cfg.GlobalPackagesDir(),
 		}
 
 		for _, dir := range expectedDirs {
@@ -250,26 +343,33 @@ func TestEnsureDirs(t *testing.T) {
 		}
 
 		// File paths defined by SPEC must not be created as directories by EnsureDirs.
-		for _, filePath := range []string{cfg.DefaultVersionFile(), cfg.NodeIndexCacheFile()} {
+		for _, filePath := range []string{cfg.DefaultVersionFile(), cfg.NodeIndexCacheFile(), cfg.GlobalManifestFile()} {
 			if _, err := os.Stat(filePath); !os.IsNotExist(err) {
 				t.Errorf("expected %q not to be created by EnsureDirs(), stat err = %v", filePath, err)
 			}
 		}
 
-		// Place a sentinel file and confirm repeated EnsureDirs is idempotent and non-destructive.
-		sentinel := filepath.Join(cfg.BinDir(), "sentinel")
-		if err := os.WriteFile(sentinel, []byte("keep"), 0o644); err != nil {
-			t.Fatalf("failed to write sentinel file: %v", err)
+		// Place sentinel files and confirm repeated EnsureDirs is idempotent and non-destructive.
+		sentinels := []string{
+			filepath.Join(cfg.BinDir(), "sentinel"),
+			filepath.Join(cfg.GlobalPackagesDir(), "sentinel"),
+		}
+		for _, sentinel := range sentinels {
+			if err := os.WriteFile(sentinel, []byte("keep"), 0o644); err != nil {
+				t.Fatalf("failed to write sentinel file %q: %v", sentinel, err)
+			}
 		}
 		if err := cfg.EnsureDirs(); err != nil {
 			t.Fatalf("EnsureDirs() second call failed: %v", err)
 		}
-		data, err := os.ReadFile(sentinel)
-		if err != nil {
-			t.Fatalf("sentinel file missing after second EnsureDirs(): %v", err)
-		}
-		if string(data) != "keep" {
-			t.Errorf("sentinel content = %q, want %q", string(data), "keep")
+		for _, sentinel := range sentinels {
+			data, err := os.ReadFile(sentinel)
+			if err != nil {
+				t.Fatalf("sentinel file %q missing after second EnsureDirs(): %v", sentinel, err)
+			}
+			if string(data) != "keep" {
+				t.Errorf("sentinel %q content = %q, want %q", sentinel, string(data), "keep")
+			}
 		}
 	})
 
@@ -336,6 +436,39 @@ func TestEnsureDirs(t *testing.T) {
 		cfg := &config.Config{Home: home}
 		if err := cfg.EnsureDirs(); err == nil {
 			t.Fatal("EnsureDirs() with regular file at cache/store = nil, want non-nil error")
+		}
+	})
+
+	t.Run("regular file blocking global directory returns error", func(t *testing.T) {
+		home := filepath.Join(t.TempDir(), "n1")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatalf("failed to create home dir: %v", err)
+		}
+		blocker := filepath.Join(home, "global")
+		if err := os.WriteFile(blocker, []byte("file"), 0o644); err != nil {
+			t.Fatalf("failed to create blocker file: %v", err)
+		}
+
+		cfg := &config.Config{Home: home}
+		if err := cfg.EnsureDirs(); err == nil {
+			t.Fatal("EnsureDirs() with regular file at global = nil, want non-nil error")
+		}
+	})
+
+	t.Run("regular file blocking global packages subdirectory returns error", func(t *testing.T) {
+		home := filepath.Join(t.TempDir(), "n1")
+		globalDir := filepath.Join(home, "global")
+		if err := os.MkdirAll(globalDir, 0o755); err != nil {
+			t.Fatalf("failed to create global dir: %v", err)
+		}
+		blocker := filepath.Join(globalDir, "packages")
+		if err := os.WriteFile(blocker, []byte("file"), 0o644); err != nil {
+			t.Fatalf("failed to create blocker file: %v", err)
+		}
+
+		cfg := &config.Config{Home: home}
+		if err := cfg.EnsureDirs(); err == nil {
+			t.Fatal("EnsureDirs() with regular file at global/packages = nil, want non-nil error")
 		}
 	})
 }

@@ -13,6 +13,8 @@ const (
 	DefaultNodeMirror = "https://nodejs.org/dist"
 	// DefaultRegistry is the default base URL for the npm registry.
 	DefaultRegistry = "https://registry.npmjs.org"
+	// DefaultReleaseBaseURL is the default base URL for n1 GitHub Releases.
+	DefaultReleaseBaseURL = "https://github.com/tako-dayo8/n1/releases"
 
 	// EnvHome is the environment variable overriding the n1 home directory.
 	EnvHome = "N1_HOME"
@@ -20,13 +22,16 @@ const (
 	EnvNodeMirror = "N1_NODE_MIRROR"
 	// EnvRegistry is the environment variable overriding the npm registry URL.
 	EnvRegistry = "N1_REGISTRY"
+	// EnvReleaseBaseURL is the environment variable overriding the n1 release base URL.
+	EnvReleaseBaseURL = "N1_RELEASE_BASE_URL"
 )
 
 // Config holds resolved runtime paths and endpoint URLs for n1.
 type Config struct {
-	Home       string // Resolved N1_HOME (default: <UserHomeDir>/.n1), cleaned absolute path
-	NodeMirror string // Resolved N1_NODE_MIRROR (trailing slash trimmed)
-	Registry   string // Resolved N1_REGISTRY (trailing slash trimmed)
+	Home           string // Resolved N1_HOME (default: <UserHomeDir>/.n1), cleaned absolute path
+	NodeMirror     string // Resolved N1_NODE_MIRROR (trailing slash trimmed)
+	Registry       string // Resolved N1_REGISTRY (trailing slash trimmed)
+	ReleaseBaseURL string // Resolved N1_RELEASE_BASE_URL (trailing slash trimmed)
 }
 
 // Load resolves Config from environment variables and defaults.
@@ -47,9 +52,10 @@ func Load() (*Config, error) {
 	home = filepath.Clean(absHome)
 
 	return &Config{
-		Home:       home,
-		NodeMirror: resolveURL(os.Getenv(EnvNodeMirror), DefaultNodeMirror),
-		Registry:   resolveURL(os.Getenv(EnvRegistry), DefaultRegistry),
+		Home:           home,
+		NodeMirror:     resolveURL(os.Getenv(EnvNodeMirror), DefaultNodeMirror),
+		Registry:       resolveURL(os.Getenv(EnvRegistry), DefaultRegistry),
+		ReleaseBaseURL: resolveURL(os.Getenv(EnvReleaseBaseURL), DefaultReleaseBaseURL),
 	}, nil
 }
 
@@ -96,6 +102,21 @@ func (c *Config) TmpDir() string {
 	return filepath.Join(c.Home, "tmp")
 }
 
+// GlobalDir returns the root directory for globally installed packages and metadata.
+func (c *Config) GlobalDir() string {
+	return filepath.Join(c.Home, "global")
+}
+
+// GlobalPackagesDir returns the directory storing isolated global package installations.
+func (c *Config) GlobalPackagesDir() string {
+	return filepath.Join(c.GlobalDir(), "packages")
+}
+
+// GlobalManifestFile returns the path to the global packages manifest file.
+func (c *Config) GlobalManifestFile() string {
+	return filepath.Join(c.GlobalDir(), "packages.toml")
+}
+
 // DefaultVersionFile returns the path to the global default Node.js version file.
 func (c *Config) DefaultVersionFile() string {
 	return filepath.Join(c.Home, "default-version")
@@ -122,6 +143,8 @@ func (c *Config) EnsureDirs() error {
 		c.StoreDir(),
 		c.XCacheDir(),
 		c.TmpDir(),
+		c.GlobalDir(),
+		c.GlobalPackagesDir(),
 	}
 
 	for _, dir := range dirs {
