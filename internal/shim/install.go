@@ -17,8 +17,8 @@ const (
 	methodCopy     = "copy"
 )
 
-// ShimNames lists the shims installed under ~/.n1/bin (no npx or npm shims).
-var ShimNames = []string{"node", "n1x"}
+// ShimNames lists all shims installed under ~/.n1/bin.
+var ShimNames = []string{"node", "n1x", "npm", "npx"}
 
 // InstalledShim describes a shim binary or symlink created by InstallShims.
 type InstalledShim struct {

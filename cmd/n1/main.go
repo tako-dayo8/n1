@@ -19,6 +19,10 @@ func main() {
 	switch shim.DetectMode(argv0) {
 	case shim.ModeNode:
 		os.Exit(shim.RunNodeShim(context.Background(), args, "", os.Stderr, shim.ExecBinary))
+	case shim.ModeNPM:
+		os.Exit(shim.RunBundledCLIShim(context.Background(), "npm", args, "", os.Stderr, shim.ExecBinary))
+	case shim.ModeNPX:
+		os.Exit(shim.RunBundledCLIShim(context.Background(), "npx", args, "", os.Stderr, shim.ExecBinary))
 	case shim.ModeN1X:
 		os.Exit(cli.ExecuteArgs(append([]string{"x"}, args...)))
 	default:

@@ -106,6 +106,24 @@ func (p Platform) BinDirRelPath() string {
 	return "bin"
 }
 
+// BundledCLIRelPath returns the relative path inside a Node.js toolchain
+// directory to the bundled JS entrypoint for "npm" or "npx".
+//
+//	Unix:    lib/node_modules/npm/bin/<tool>-cli.js
+//	Windows: node_modules/npm/bin/<tool>-cli.js
+func (p Platform) BundledCLIRelPath(tool string) (string, error) {
+	switch tool {
+	case "npm", "npx":
+	default:
+		return "", fmt.Errorf("unsupported bundled CLI tool %q", tool)
+	}
+	script := tool + "-cli.js"
+	if p.GOOS == "windows" {
+		return filepath.Join("node_modules", "npm", "bin", script), nil
+	}
+	return filepath.Join("lib", "node_modules", "npm", "bin", script), nil
+}
+
 func normalizeVersion(version string) (string, error) {
 	ver := strings.TrimSpace(version)
 	ver = strings.TrimPrefix(ver, "v")

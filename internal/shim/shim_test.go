@@ -50,13 +50,37 @@ func TestDetectMode(t *testing.T) {
 		{name: "relative posix n1x", argv0: "./n1x", want: shim.ModeN1X},
 		{name: "trimmed whitespace n1x", argv0: "\tn1x\n", want: shim.ModeN1X},
 
+		// npm shim cases
+		{name: "bare npm", argv0: "npm", want: shim.ModeNPM},
+		{name: "posix path npm", argv0: "/home/u/.n1/bin/npm", want: shim.ModeNPM},
+		{name: "uppercase npm", argv0: "NPM", want: shim.ModeNPM},
+		{name: "uppercase npm.exe", argv0: "NPM.EXE", want: shim.ModeNPM},
+		{name: "windows path npm.exe", argv0: `C:\Users\u\.n1\bin\npm.exe`, want: shim.ModeNPM},
+		{name: "relative posix npm", argv0: "./npm", want: shim.ModeNPM},
+		{name: "mixed case path npm.exe", argv0: "/opt/N1/Bin/NpM.ExE", want: shim.ModeNPM},
+		{name: "trimmed whitespace npm", argv0: "  npm  ", want: shim.ModeNPM},
+
+		// npx shim cases
+		{name: "bare npx", argv0: "npx", want: shim.ModeNPX},
+		{name: "posix path npx", argv0: "/home/u/.n1/bin/npx", want: shim.ModeNPX},
+		{name: "uppercase npx", argv0: "NPX", want: shim.ModeNPX},
+		{name: "uppercase npx.exe", argv0: "NPX.exe", want: shim.ModeNPX},
+		{name: "windows path npx.exe", argv0: `C:\n1\bin\npx.exe`, want: shim.ModeNPX},
+		{name: "relative posix npx", argv0: "./npx", want: shim.ModeNPX},
+		{name: "mixed case path npx.exe", argv0: "/opt/N1/Bin/NpX.ExE", want: shim.ModeNPX},
+		{name: "trimmed whitespace npx", argv0: "\tnpx\n", want: shim.ModeNPX},
+
 		// Default n1 cases (including non-shimmed tools and blank inputs)
 		{name: "bare n1", argv0: "n1", want: shim.ModeN1},
 		{name: "posix path n1", argv0: "/usr/local/bin/n1", want: shim.ModeN1},
 		{name: "n1.exe", argv0: "n1.exe", want: shim.ModeN1},
-		{name: "npx not shimmed", argv0: "npx", want: shim.ModeN1},
-		{name: "npm not shimmed", argv0: "npm", want: shim.ModeN1},
-		{name: "posix path npx not shimmed", argv0: "/home/u/.n1/bin/npx", want: shim.ModeN1},
+		{name: "pnpm not shimmed", argv0: "pnpm", want: shim.ModeN1},
+		{name: "yarn not shimmed", argv0: "yarn", want: shim.ModeN1},
+		{name: "corepack not shimmed", argv0: "corepack", want: shim.ModeN1},
+		{name: "npm-cli suffix mismatch", argv0: "npm-cli", want: shim.ModeN1},
+		{name: "npx-helper suffix mismatch", argv0: "npx-helper", want: shim.ModeN1},
+		{name: "npm.cmd not stripped", argv0: "npm.cmd", want: shim.ModeN1},
+		{name: "double extension npm.exe.bak", argv0: "npm.exe.bak", want: shim.ModeN1},
 		{name: "empty string", argv0: "", want: shim.ModeN1},
 		{name: "whitespace only", argv0: "  ", want: shim.ModeN1},
 		{name: "nodejs prefix mismatch", argv0: "nodejs", want: shim.ModeN1},
@@ -229,7 +253,14 @@ func TestInstallShims(t *testing.T) {
 		return name
 	}
 
-	t.Run("installs only node and n1x and creates absolute symlinks when target is outside binDir", func(t *testing.T) {
+	t.Run("ShimNames lists all 4 shims", func(t *testing.T) {
+		want := []string{"node", "n1x", "npm", "npx"}
+		if !reflect.DeepEqual(shim.ShimNames, want) {
+			t.Fatalf("ShimNames = %v, want %v", shim.ShimNames, want)
+		}
+	})
+
+	t.Run("installs node, n1x, npm, and npx and creates absolute symlinks when target is outside binDir", func(t *testing.T) {
 		root := t.TempDir()
 		binDir := filepath.Join(root, "n1", "bin")
 		target := createFakeBinary(t, filepath.Join(root, "dist", "n1"), "#!/bin/sh\necho n1\n")
@@ -238,8 +269,8 @@ func TestInstallShims(t *testing.T) {
 		if err != nil {
 			t.Fatalf("InstallShims() unexpected error: %v", err)
 		}
-		if len(installed) != 2 {
-			t.Fatalf("len(installed) = %d, want 2 (%+v)", len(installed), installed)
+		if len(installed) != 4 {
+			t.Fatalf("len(installed) = %d, want 4 (%+v)", len(installed), installed)
 		}
 
 		gotNames := make([]string, 0, len(installed))
@@ -247,20 +278,25 @@ func TestInstallShims(t *testing.T) {
 			gotNames = append(gotNames, s.Name)
 		}
 		sort.Strings(gotNames)
-		if !reflect.DeepEqual(gotNames, []string{"n1x", "node"}) {
-			t.Fatalf("installed shim names = %v, want [n1x node]", gotNames)
+		if !reflect.DeepEqual(gotNames, []string{"n1x", "node", "npm", "npx"}) {
+			t.Fatalf("installed shim names = %v, want [n1x node npm npx]", gotNames)
 		}
 
-		// Verify ONLY node and n1x exist in binDir (explicitly no npx/npm).
+		// Verify all 4 shims exist in binDir and out-of-scope tools (pnpm/yarn/corepack) do not.
 		dirNames := readDirNames(t, binDir)
-		wantDirNames := []string{expectedShimFileName("n1x"), expectedShimFileName("node")}
+		wantDirNames := []string{
+			expectedShimFileName("n1x"),
+			expectedShimFileName("node"),
+			expectedShimFileName("npm"),
+			expectedShimFileName("npx"),
+		}
 		sort.Strings(wantDirNames)
 		if !reflect.DeepEqual(dirNames, wantDirNames) {
 			t.Fatalf("binDir entries = %v, want %v", dirNames, wantDirNames)
 		}
-		for _, forbidden := range []string{"npx", "npm", "npx.exe", "npm.exe"} {
+		for _, forbidden := range []string{"pnpm", "yarn", "corepack", "pnpm.exe", "yarn.exe", "corepack.exe"} {
 			if _, err := os.Lstat(filepath.Join(binDir, forbidden)); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("forbidden shim %q should not exist (err=%v)", forbidden, err)
+				t.Fatalf("out-of-scope shim %q should not exist (err=%v)", forbidden, err)
 			}
 		}
 
@@ -344,12 +380,18 @@ func TestInstallShims(t *testing.T) {
 		if err != nil {
 			t.Fatalf("InstallShims() error: %v", err)
 		}
-		if len(installed) != 2 {
-			t.Fatalf("len(installed) = %d, want 2", len(installed))
+		if len(installed) != 4 {
+			t.Fatalf("len(installed) = %d, want 4", len(installed))
 		}
 
 		dirNames := readDirNames(t, binDir)
-		wantDirNames := []string{n1Name, expectedShimFileName("n1x"), expectedShimFileName("node")}
+		wantDirNames := []string{
+			n1Name,
+			expectedShimFileName("n1x"),
+			expectedShimFileName("node"),
+			expectedShimFileName("npm"),
+			expectedShimFileName("npx"),
+		}
 		sort.Strings(wantDirNames)
 		if !reflect.DeepEqual(dirNames, wantDirNames) {
 			t.Fatalf("binDir entries = %v, want %v", dirNames, wantDirNames)
@@ -394,25 +436,29 @@ func TestInstallShims(t *testing.T) {
 			t.Fatalf("second InstallShims() error: %v", err)
 		}
 
-		// Replace node with a regular file and n1x with a broken symlink (or regular file on Windows).
-		nodePath := filepath.Join(binDir, expectedShimFileName("node"))
-		n1xPath := filepath.Join(binDir, expectedShimFileName("n1x"))
-		if err := os.Remove(nodePath); err != nil {
-			t.Fatalf("remove node shim: %v", err)
-		}
-		if err := os.WriteFile(nodePath, []byte("stale regular file"), 0o644); err != nil {
-			t.Fatalf("write stale node file: %v", err)
-		}
-		if err := os.Remove(n1xPath); err != nil {
-			t.Fatalf("remove n1x shim: %v", err)
-		}
-		if runtime.GOOS != "windows" {
-			if err := os.Symlink(filepath.Join(root, "does-not-exist", "broken"), n1xPath); err != nil {
-				t.Fatalf("create broken symlink: %v", err)
+		// Replace node/npm with regular files and n1x/npx with broken symlinks (or regular files on Windows).
+		for _, name := range []string{"node", "npm"} {
+			p := filepath.Join(binDir, expectedShimFileName(name))
+			if err := os.Remove(p); err != nil {
+				t.Fatalf("remove %s shim: %v", name, err)
 			}
-		} else {
-			if err := os.WriteFile(n1xPath, []byte("stale n1x file"), 0o644); err != nil {
-				t.Fatalf("write stale n1x file: %v", err)
+			if err := os.WriteFile(p, []byte("stale "+name+" file"), 0o644); err != nil {
+				t.Fatalf("write stale %s file: %v", name, err)
+			}
+		}
+		for _, name := range []string{"n1x", "npx"} {
+			p := filepath.Join(binDir, expectedShimFileName(name))
+			if err := os.Remove(p); err != nil {
+				t.Fatalf("remove %s shim: %v", name, err)
+			}
+			if runtime.GOOS != "windows" {
+				if err := os.Symlink(filepath.Join(root, "does-not-exist", "broken-"+name), p); err != nil {
+					t.Fatalf("create broken symlink for %s: %v", name, err)
+				}
+			} else {
+				if err := os.WriteFile(p, []byte("stale "+name+" file"), 0o644); err != nil {
+					t.Fatalf("write stale %s file: %v", name, err)
+				}
 			}
 		}
 
@@ -424,7 +470,12 @@ func TestInstallShims(t *testing.T) {
 
 		// Verify zero leftover temp files or unexpected entries.
 		dirNames := readDirNames(t, binDir)
-		wantDirNames := []string{expectedShimFileName("n1x"), expectedShimFileName("node")}
+		wantDirNames := []string{
+			expectedShimFileName("n1x"),
+			expectedShimFileName("node"),
+			expectedShimFileName("npm"),
+			expectedShimFileName("npx"),
+		}
 		sort.Strings(wantDirNames)
 		if !reflect.DeepEqual(dirNames, wantDirNames) {
 			t.Fatalf("binDir entries after replacement = %v, want %v (leftover temp files?)", dirNames, wantDirNames)
@@ -463,6 +514,8 @@ func TestInstallShims(t *testing.T) {
 			t.Fatalf("mkdir: %v", err)
 		}
 		selfOverwriteTarget := createFakeBinary(t, filepath.Join(binDir, expectedShimFileName("node")), "self")
+		selfOverwriteNPM := createFakeBinary(t, filepath.Join(binDir, expectedShimFileName("npm")), "self-npm")
+		selfOverwriteNPX := createFakeBinary(t, filepath.Join(binDir, expectedShimFileName("npx")), "self-npx")
 
 		cases := []struct {
 			name         string
@@ -475,7 +528,9 @@ func TestInstallShims(t *testing.T) {
 			{name: "whitespace targetBinary", binDir: binDir, targetBinary: "  \t "},
 			{name: "non-existent targetBinary", binDir: binDir, targetBinary: filepath.Join(root, "missing-n1")},
 			{name: "directory as targetBinary", binDir: binDir, targetBinary: dirTarget},
-			{name: "targetBinary collides with shim destination", binDir: binDir, targetBinary: selfOverwriteTarget},
+			{name: "targetBinary collides with node shim destination", binDir: binDir, targetBinary: selfOverwriteTarget},
+			{name: "targetBinary collides with npm shim destination", binDir: binDir, targetBinary: selfOverwriteNPM},
+			{name: "targetBinary collides with npx shim destination", binDir: binDir, targetBinary: selfOverwriteNPX},
 		}
 
 		for _, tc := range cases {
