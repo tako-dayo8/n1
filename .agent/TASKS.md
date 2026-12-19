@@ -17,8 +17,8 @@
 
 ## 未着手 (Todo)
 
-- [ ] **CI/CD Phase 2（将来拡張候補）**: GHCR Docker イメージ公開、Docker 実環境 E2E ワークフロー（`e2e.yml`）、Homebrew Tap / Scoop / Winget 配布
-- [ ] **本体 Phase 3（将来拡張候補）**: `StrictLinker` (pnpm 型)、Workspaces、`.npmrc` 認証、`peerDependencies` 自動解決、ライフサイクルスクリプト明示実行など（`optionalDependencies` の `os`/`cpu`/`libc` フィルタは Phase 2 追加仕様として `SPEC_PHASE2.md` §6 で設計済み）
+- [ ] **CI/CD Phase 2（将来拡張候補）**: GHCR Docker イメージ公開、Homebrew Tap / Scoop / Winget 配布
+- [ ] **本体 Phase 4（将来拡張候補）**: `StrictLinker` (pnpm 型)、Workspaces、`.npmrc` プライベート認証、ライフサイクルスクリプト明示実行（`postinstall` 許可リスト・`pre`/`post` フック）、`overrides`、`pnpm`/`yarn` シム管理など
 
 ## 完了 (Done)
 
@@ -49,3 +49,4 @@
 - [x] Phase 2 機能実装（ブランチ `feat/phase2`: `n1 upgrade [version] [--check]` 自己アップデート、`n1 add/remove/list -g` 隔離型グローバルパッケージ管理、`n1 node uninstall` オフライン削除＋アクティブ/デフォルト保護＋`--force`、旧トップレベル `n1 use` 完全廃止、実バイナリ自己置換統合テスト含む全14内部パッケージテスト・6ターゲットビルド・`docker build -t n1-test .` 再ビルド＆Docker 実環境 E2E 通過） (2026-12-10)
 - [x] Hotfix: Go `1.27.5` セキュリティ更新（ブランチ `hotfix/go-1.27.5-security` / `v0.2.2`: `go.mod` / `Dockerfile` を `go 1.27.5` へ引き上げ、`govulncheck` で検知された Go 1.27.4 標準ライブラリ脆弱性 4 件 `GO-2026-7052` / `GO-2026-7051` / `GO-2026-7049` / `GO-2026-7038` を解消） (2026-12-11)
 - [x] Phase 2 追加機能（Wave 5・ブランチ `feat/phase2`）: `optionalDependencies`（`os`/`cpu`/`libc` フィルタ、`internal/platform` 新設、`FetchVersionMeta` キャッシュ、`n1.lock` v2 クロスプラットフォーム対応、`package.json` 未知キー保持、`n1x` `.n1x-ready.v2` 再構築、`n1 list` `OptionalDependencies:` 表示）＋マージ前 3 OS 実レジストリ E2E ワークフロー（`.github/workflows/e2e.yml`）実装・1対1レビュー・独立テスト（全 15 パッケージ PASS）・`govulncheck` 0件・`docker build -t n1-test .` 再ビルド＆Docker 実機 E2E（`tsx`/`esbuild`/`vite`/`@biomejs/biome`/`N1_LIBC=musl rollup`/v1→v2移行）通過 (2026-12-14)
+- [x] Phase 3 全機能実装（Wave 1〜4・ブランチ `feat/phase3`）: Node.js 同梱 `npm`/`npx` 透過シム＆予約名保護、`peerDependencies` 自動解決（pnpm/Bun 方式・ルート peer 対応・`n1.lock` v3・`.n1x-ready.v3`・`n1 list` `PeerDependencies:` 表示）、依存管理コマンド（`n1 update` [`up` なし・`--latest`・`-g`]、`n1 outdated` [終了コード 0・`-g`・`--json`]、`n1 audit` [`--audit-level`・`--fix`・`--force`・`--dry-run`・`--json`]）、キャッシュ管理（`n1 cache dir/status/clean [--dry-run]`）、環境診断（`n1 doctor [--fix] [--online] [--json]`）、`README{,_JA}.md`・`.github/workflows/e2e.yml` 拡充を `/swarm` マルチエージェント体制で実装・1対1レビュー・独立テスト（全 18 内部パッケージ PASS）・6 ターゲットビルド・`docker build -t n1-test .` 再ビルド＆Docker 実機 E2E 通過 (2026-12-17)

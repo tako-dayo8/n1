@@ -10,6 +10,7 @@
 | [coding-workflow.md](./coding-workflow.md) | コーディング時のマルチエージェント開発体制（コーダー・レビュアー・テスター・マネージャー）の詳細プロトコル |
 | [SPEC.md](./SPEC.md) | `n1` / `n1x` の Phase 1 (MVP) 要件定義・データ構造・アーキテクチャ・実装マイルストーン仕様書 |
 | [SPEC_PHASE2.md](./SPEC_PHASE2.md) | Phase 2（`n1 upgrade`・グローバルパッケージ管理 `add/remove/list -g`・`n1 node uninstall`・**`optionalDependencies` 対応（`os`/`cpu`/`libc` フィルタ、`n1.lock` v2）**）の設計・要件仕様書 |
+| [SPEC_PHASE3.md](./SPEC_PHASE3.md) | Phase 3（`npm`/`npx` 透過シム・`peerDependencies` 自動解決＆`n1.lock` v3・依存管理 `update`/`outdated`/`audit`・キャッシュ＆診断 `cache`/`doctor`）の設計・要件仕様書 |
 
 ## 運用ガイド
 
